@@ -16,3 +16,8 @@ tickers = ["MMM"]
 forms = ["10-K", "10-Q", "8-K"]
 start_date = "2015-01-01"       # filing date, inclusive
 end_date = "2023-12-31"
+
+[financebench]
+# Pinned commit of github.com/patronus-ai/financebench (CC-BY-NC-4.0).
+ref = "cc39aeb4afdf33909ee1412188bf89035950c2eb"
+max_requests_per_sec = 4

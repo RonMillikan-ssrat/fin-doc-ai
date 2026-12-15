@@ -9,6 +9,7 @@ description = "Enterprise-style document AI platform on public financial data (E
 requires-python = ">=3.11"
 dependencies = [
     "requests>=2.31",
+    "pypdf[crypto]>=5",
 ]
 
 [project.optional-dependencies]

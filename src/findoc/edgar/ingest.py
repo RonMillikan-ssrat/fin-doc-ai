@@ -14,14 +14,12 @@ Rules:
 """
 from __future__ import annotations
 
-import hashlib
-import json
 import logging
-import os
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import date
 from pathlib import Path
 
+from ..storage import Manifest, atomic_write, sha256, utc_now
 from .client import EdgarClient, EdgarError
 from .filings import (
     SUBMISSIONS_PAGE_URL,
@@ -42,26 +40,6 @@ class IngestResult:
     downloaded: list[str] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
     failed: list[tuple[str, str]] = field(default_factory=list)
-
-
-class Manifest:
-    def __init__(self, path: Path):
-        self.path = path
-        self.accessions: set[str] = set()
-        if path.exists():
-            with path.open() as fh:
-                for line in fh:
-                    if line.strip():
-                        self.accessions.add(json.loads(line)["accession"])
-
-    def __contains__(self, accession: str) -> bool:
-        return accession in self.accessions
-
-    def append(self, record: dict) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("a") as fh:
-            fh.write(json.dumps(record, sort_keys=True) + "\n")
-        self.accessions.add(record["accession"])
 
 
 def list_filings(
@@ -90,19 +68,9 @@ def list_filings(
     return filings
 
 
-def _atomic_write(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".part")
-    with tmp.open("wb") as fh:
-        fh.write(data)
-        fh.flush()
-        os.fsync(fh.fileno())
-    tmp.replace(path)
-
-
 def download_filings(client: EdgarClient, filings: list[Filing], data_dir: Path) -> IngestResult:
     root = data_dir / "raw" / "edgar"
-    manifest = Manifest(root / "manifest.jsonl")
+    manifest = Manifest(root / "manifest.jsonl", key="accession")
     result = IngestResult()
     for f in filings:
         if f.accession in manifest:
@@ -115,12 +83,12 @@ def download_filings(client: EdgarClient, filings: list[Filing], data_dir: Path)
             result.failed.append((f.accession, str(exc)))
             continue
         rel = Path(str(f.cik)) / f.accession / f.primary_document
-        _atomic_write(root / rel, body)
+        atomic_write(root / rel, body)
         record = f.to_dict() | {
             "path": str(rel),
             "bytes": len(body),
-            "sha256": hashlib.sha256(body).hexdigest(),
-            "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "sha256": sha256(body),
+            "fetched_at": utc_now(),
         }
         manifest.append(record)
         result.downloaded.append(f.accession)

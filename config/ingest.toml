@@ -1,0 +1,18 @@
+# EDGAR ingestion config.
+# SEC requires a descriptive User-Agent with contact info. Put your real one in
+# config/local.toml (git-ignored), e.g.:
+#   [edgar]
+#   user_agent = "Ron Millikan you@example.com"
+# Values in local.toml override this file.
+
+[edgar]
+user_agent = ""                 # required; set in config/local.toml
+max_requests_per_sec = 8        # SEC fair-access limit is 10/s; stay under it
+
+[ingest]
+data_dir = "data"
+# Start small. MMM (3M) is in the FinanceBench open-source set.
+tickers = ["MMM"]
+forms = ["10-K", "10-Q", "8-K"]
+start_date = "2015-01-01"       # filing date, inclusive
+end_date = "2023-12-31"

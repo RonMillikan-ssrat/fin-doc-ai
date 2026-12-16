@@ -59,3 +59,53 @@ def test_multiple_companies(qu):
 def test_aliases_for_unknown_company_rejected():
     with pytest.raises(ValueError, match="not in the index"):
         QueryUnderstanding(["3M"], {"Nonexistent Co": ["NX"]})
+
+
+# ---------------- experiment 1b, change A: strip filter terms ----------------
+
+def test_residual_removes_company_and_year_mentions(qu):
+    u = qu.parse("What is the FY2018 capital expenditure amount for 3M?")
+    assert u.residual_query() == "What is the capital expenditure amount for ?"
+
+
+def test_residual_handles_possessive_alias_and_spaced_fy(qu):
+    u = qu.parse("Are JnJ's FY 2022 financials high growth?")
+    assert u.residual_query() == "Are financials high growth?"
+
+
+def test_residual_keeps_terms_whose_filter_is_not_applied(qu):
+    u = qu.parse("3M capex in 2018")
+    assert u.residual_query(strip_period=False) == "capex in 2018"
+    assert qu.parse("capex in 2018").residual_query(strip_company=True, strip_period=False) == "capex in 2018"
+
+
+def test_residual_never_empty(qu):
+    assert qu.parse("3M FY2018").residual_query() == "3M FY2018"
+
+
+def test_filter_still_applied_after_strip(qu):
+    u = qu.parse("FY2018 capex for 3M")
+    f = u.to_filter()
+    assert f.companies == ["3M"] and (f.min_period, f.max_period) == (2018, 2018)
+
+
+# ---------------- experiment 1b, change B: softer period rule ----------------
+
+@pytest.mark.parametrize("q, lo, hi, rule", [
+    # the four questions the strict rule filtered out
+    ("What production rate changes is 3M forecasting for FY2023?", 2022, 2023, "latest+forward"),
+    ("Is growth in JnJ's adjusted EPS expected to accelerate in FY2023?", 2022, 2023, "latest+forward"),
+    ("As of FY 2021, how much did 3M expect to pay for its retirees in 2024?", 2020, 2021, "as-of+forward"),
+    # ordinary questions keep the exact year
+    ("What is the FY2018 capex for 3M?", 2018, 2018, "latest"),
+    ("Was there any drop in cash between FY 2023 and Q2 of FY2024 for 3M?", 2024, 2024, "latest"),
+])
+def test_soft_period_rule(qu, q, lo, hi, rule):
+    u = qu.parse(q, soft_period=True)
+    f = u.to_filter()
+    assert (f.min_period, f.max_period, u.period_rule) == (lo, hi, rule)
+
+
+def test_strict_rule_unchanged(qu):
+    u = qu.parse("As of FY 2021, how much did 3M expect to pay in 2024?")
+    assert (u.period, u.min_period, u.period_rule) == (2024, None, "latest")

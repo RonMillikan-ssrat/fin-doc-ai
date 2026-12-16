@@ -13,6 +13,7 @@ evaluation.
 | Audit trail: hash-chained run records, lineage sidecars, run IDs in every manifest | done |
 | BM25 index (own implementation), retrieval API with metadata filters, query audit log, retrieval eval | done |
 | Experiment 1: query understanding (company / fiscal year -> filters) | done |
+| Experiment 1b: softer period rule (kept), strip filter terms (rejected), paired comparison with sign test | done |
 | Dense embeddings, hybrid + rerank | next |
 | Inference gateway (vLLM on desktop GPU + hosted API) | planned |
 | Evaluation harness (retrieval recall@k, citations, numbers checked against XBRL) | planned |
@@ -48,6 +49,7 @@ findoc index                       # BM25 index per chunk set -> data/index/bm25
 findoc search "3M capital expenditure 2018" --doc 3M_2018_10K   # logged to data/audit/queries.jsonl
 findoc eval-retrieval              # hit@k / recall@k / MRR: corpus, auto-company, auto, doc scopes
 findoc search "3M FY2018 capital expenditure" --auto   # filters from the query text
+findoc eval-compare auto auto-soft # per-question wins/losses + sign test between two scopes
 findoc audit-log                   # recent runs: status, command, git commit, run_id
 findoc audit-verify                # check the audit log hash chain
 FINDOC_USER_AGENT="Your Name you@example.com" pytest -m network   # live smoke test
@@ -108,6 +110,23 @@ forward-looking or "as of" phrasing ("forecasting for FY2023" is answered in
 the FY2022 10-K; "as of FY2021 ... expect to pay in 2024"). The latest-year
 rule is wrong for those. Remaining gap to the oracle: 30 questions where the
 company and year match more than one filing (10-K, 10-Q, 8-K, earnings).
+
+### Experiment 1b: two follow-up changes, judged question by question
+
+With 150 questions, one question moves hit@k by 0.0067, so summary tables
+alone can mislead. `findoc eval-compare` counts per-question wins and losses
+between two settings and runs an exact sign test.
+
+| Comparison (page index) | hit@5 W-L | hit@10 W-L | p (hit@10) | Decision |
+|---|---|---|---|---|
+| filters (company + soft year) vs no filters | 22-0 | 42-0 | <0.001 | large, never hurts |
+| B: soft year rule vs latest-year rule | 2-0 | 2-0 | 0.50 | keep: fixes 3 of 4 filtered-out answers, no losses |
+| A: strip company + year words from scored query | 9-11 | 11-17 | 0.35 | reject: churns ~25 questions both ways |
+| A': strip company only | 10-11 | 12-16 | 0.57 | reject |
+
+Soft year rule: "as of FY X" sets the year to X; forward-looking wording
+(forecast, expect, guidance, outlook) also admits the prior year's filing.
+`search --auto` uses company filter + soft year rule, without stripping.
 
 Raw files land in `data/raw/edgar/{cik}/{accession}/`, and
 `data/raw/edgar/manifest.jsonl` records each one (URL, filing date, sha256).

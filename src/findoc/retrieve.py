@@ -168,7 +168,8 @@ class Retriever:
 
 
 def audited_search(
-    retriever: Retriever, query: str, k: int, f: Filter, data_dir: Path, user: str, request_id: str
+    retriever: Retriever, query: str, k: int, f: Filter, data_dir: Path, user: str, request_id: str,
+    original_query: str | None = None,
 ) -> tuple[list[Hit], dict]:
     """Search and append a hash-chained query audit record.
 
@@ -182,7 +183,8 @@ def audited_search(
         "request_id": request_id,
         "user": user,
         "at": utc_now(),
-        "query": query,
+        "query": original_query if original_query is not None else query,
+        "scored_query": query,
         "filters": f.to_dict(),
         "k": k,
         "index_id": retriever.index_id,

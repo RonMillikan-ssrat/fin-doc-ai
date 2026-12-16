@@ -36,7 +36,6 @@ from .retrieve import Filter
 _SUFFIXES = {"corporation", "corp", "inc", "incorporated", "company", "co", "group", "holdings", "plc", "ltd"}
 _COMMON_WORDS = {"block", "cost", "target", "gap", "visa", "apple", "ball"}
 _NON_ALNUM = re.compile(r"[^a-z0-9]+")
-_YEAR = re.compile(r"(?<!\d)(20\d\d)(?!\d)")
 
 
 def normalize(s: str) -> str:
@@ -50,20 +49,70 @@ def _case_sensitive(alias: str) -> bool:
     return len(alias) <= 4 or alias.lower() in _COMMON_WORDS or not core.isalnum()
 
 
+_POSSESSIVE = r"(?:['\u2019]s)?"
+# A year mention as written: "FY2018", "FY 2018", "fiscal 2018", "fiscal year 2018", "2018"
+_YEAR_MENTION = re.compile(r"(?i)(?<![A-Za-z0-9])(?:FY\s?|fiscal\s+(?:year\s+)?)?(20\d\d)(?![0-9])")
+_AS_OF = re.compile(r"(?i)\bas\s+of\s+(?:the\s+end\s+of\s+)?(?:FY\s?|fiscal\s+(?:year\s+)?)?(20\d\d)(?![0-9])")
+_FORWARD = re.compile(
+    r"(?i)\b(?:forecast\w*|expect\w*|guidance|outlook|anticipat\w*|project(?:ed|ion|ions)?|plan(?:s|ned)?\s+to)\b"
+)
+
+
+def _alias_regex(alias: str, exact: bool) -> re.Pattern:
+    """Regex that finds the alias in the original text (so we know its span)."""
+    if exact:
+        return re.compile(rf"(?<![A-Za-z0-9]){re.escape(alias)}{_POSSESSIVE}(?![A-Za-z0-9])")
+    tokens = _NON_ALNUM.sub(" ", alias.lower()).split()
+    body = r"[^A-Za-z0-9]+".join(re.escape(t) for t in tokens)
+    return re.compile(rf"(?i)(?<![A-Za-z0-9]){body}{_POSSESSIVE}(?![A-Za-z0-9])")
+
+
 @dataclass
 class Understanding:
+    query: str = ""
     companies: list[str] = field(default_factory=list)
-    period: int | None = None
-    matched: list[str] = field(default_factory=list)  # which aliases fired, for audit/debug
+    period: int | None = None          # the fiscal year the question is about
+    min_period: int | None = None      # lower bound when the rule allows earlier filings
+    period_rule: str = ""              # "latest", "as-of", "+forward" (for audit/debug)
+    matched: list[str] = field(default_factory=list)  # which aliases fired
     years: list[int] = field(default_factory=list)
+    company_spans: list[tuple[int, int]] = field(default_factory=list)
+    year_spans: list[tuple[int, int]] = field(default_factory=list)
 
     def to_filter(self, use_company: bool = True, use_period: bool = True) -> Filter:
         f = Filter()
         if use_company and self.companies:
             f.companies = list(self.companies)
         if use_period and self.period is not None:
-            f.min_period = f.max_period = self.period
+            f.max_period = self.period
+            f.min_period = self.min_period if self.min_period is not None else self.period
         return f
+
+    def residual_query(self, strip_company: bool = True, strip_period: bool = True) -> str:
+        """The query with mentions that became filters removed.
+
+        Inside a filtered set every chunk is about that company and year, so those
+        words no longer separate relevant pages from irrelevant ones; left in, they
+        favour pages that merely repeat them (subsidiary lists, cover pages).
+        A mention is only removed if its filter is actually applied.
+        """
+        spans = []
+        if strip_company and self.companies:
+            spans += self.company_spans
+        if strip_period and self.period is not None:
+            spans += self.year_spans
+        if not spans:
+            return self.query
+        keep, pos = [], 0
+        for a, b in sorted(spans):
+            if a >= pos:
+                keep.append(self.query[pos:a])
+                pos = b
+            else:
+                pos = max(pos, b)
+        keep.append(self.query[pos:])
+        residual = re.sub(r"\s+", " ", " ".join(keep)).strip()
+        return residual if re.search(r"[A-Za-z0-9]", residual) else self.query
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -75,7 +124,7 @@ class QueryUnderstanding:
         unknown = set(aliases) - set(companies)
         if unknown:
             raise ValueError(f"aliases for companies not in the index: {sorted(unknown)}")
-        self.patterns: list[tuple[str, str, bool]] = []  # (company, alias, case_sensitive)
+        self.patterns: list[tuple[str, str, re.Pattern]] = []  # (company, alias, regex)
         for c in companies:
             names = {c, *aliases.get(c, [])}
             words = c.split()
@@ -83,20 +132,33 @@ class QueryUnderstanding:
             if stripped and len(stripped) < len(words):
                 names.add(" ".join(stripped))
             for n in sorted(names):
-                self.patterns.append((c, n, _case_sensitive(n)))
+                self.patterns.append((c, n, _alias_regex(n, _case_sensitive(n))))
 
-    def parse(self, query: str) -> Understanding:
-        u = Understanding()
-        norm = normalize(query)
-        for company, alias, exact in self.patterns:
-            if exact:
-                hit = re.search(rf"(?<![A-Za-z0-9]){re.escape(alias)}(?![A-Za-z0-9])", query)
-            else:
-                hit = normalize(alias) in norm
-            if hit:
+    def parse(self, query: str, soft_period: bool = False) -> Understanding:
+        """soft_period=False: period = latest year mentioned (experiment 1 rule).
+        soft_period=True: "as of FY X" sets the period to X; forward-looking
+        wording (forecast, expect, guidance, outlook, ...) also admits the prior
+        year's filing, where forecasts for year X are published.
+        """
+        u = Understanding(query=query)
+        for company, alias, rx in self.patterns:
+            spans = [m.span() for m in rx.finditer(query)]
+            if spans:
                 if company not in u.companies:
                     u.companies.append(company)
                 u.matched.append(alias)
-        u.years = sorted({int(y) for y in _YEAR.findall(query)})
-        u.period = u.years[-1] if u.years else None
+                u.company_spans += spans
+        mentions = list(_YEAR_MENTION.finditer(query))
+        u.years = sorted({int(m.group(1)) for m in mentions})
+        u.year_spans = [m.span() for m in mentions]
+        if not u.years:
+            return u
+        u.period, u.period_rule = u.years[-1], "latest"
+        if soft_period:
+            as_of = _AS_OF.search(query)
+            if as_of:
+                u.period, u.period_rule = int(as_of.group(1)), "as-of"
+            if _FORWARD.search(query):
+                u.min_period = u.period - 1
+                u.period_rule += "+forward"
         return u

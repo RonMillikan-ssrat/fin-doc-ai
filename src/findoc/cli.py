@@ -9,6 +9,7 @@
     findoc index
     findoc search "query" [--index page] [--k 5] [--doc D] [--company C] [--max-period YYYY]
     findoc eval-retrieval [--scope all|both|corpus|auto|auto-company|doc]
+    findoc eval-compare auto auto-soft [--index page] [--run RUN_ID]
     findoc audit-verify
     findoc audit-log [--last N]
 
@@ -37,7 +38,8 @@ from .http import HttpClient
 from .index.bm25 import BM25Params
 from .query import QueryUnderstanding
 from .retrieve import Filter, Retriever, audited_search, build_index
-from .eval.retrieval import KS, evaluate, load_golden
+from .eval.compare import compare, load_results
+from .eval.retrieval import ALL_SCOPES, KS, evaluate, load_golden
 from .parse.run import parse_financebench
 
 REPO_DIR = Path(__file__).resolve().parents[2]  # src/findoc/cli.py -> repo root
@@ -207,15 +209,21 @@ def cmd_search(args, cfg, ctx) -> int:
     r = Retriever(d, args.source, args.index)
     f = Filter(doc_ids=args.doc or [], companies=args.company or [], doc_types=args.doc_type or [],
                max_period=args.max_period)
+    text = args.query
     if args.auto:
-        u = QueryUnderstanding(r.companies(), load_aliases(args.entities)[0]).parse(args.query)
+        u = QueryUnderstanding(r.companies(), load_aliases(args.entities)[0]).parse(
+            args.query, soft_period=True)
         auto = u.to_filter()
         f.companies = f.companies or auto.companies
         if f.max_period is None and auto.max_period is not None:
-            f.min_period = f.max_period = auto.max_period
+            f.min_period, f.max_period = auto.min_period, auto.max_period
+        text = u.residual_query(strip_company=True, strip_period=False) if args.strip else args.query
         ctx.counts["understanding"] = u.to_dict()
-        print(f"understood: companies={u.companies} period={u.period} (matched {u.matched})")
-    hits, rec = audited_search(r, args.query, args.k, f, d, getpass.getuser(), ctx.run_id)
+        print(f"understood: companies={u.companies} period={f.min_period}..{f.max_period} "
+              f"rule={u.period_rule or '-'} (matched {u.matched})")
+        print(f"scored query: {text!r}")
+    hits, rec = audited_search(r, text, args.k, f, d, getpass.getuser(), ctx.run_id,
+                               original_query=args.query)
     ctx.counts.update(index_id=r.index_id, hits=len(hits), query_audit_seq=rec["seq"])
     print(f"index {r.index_id} ({args.index}), {len(hits)} hits, {rec['latency_ms']} ms")
     for h in hits:
@@ -230,8 +238,7 @@ def cmd_eval_retrieval(args, cfg, ctx) -> int:
     ctx.input("golden", golden_path)
     golden = load_golden(golden_path)
     tags = [args.index] if args.index else cfg.get("index", {}).get("tags", ["page"])
-    scopes = {"both": ["corpus", "doc"], "all": ["corpus", "auto-company", "auto", "doc"]}.get(
-        args.scope, [args.scope])
+    scopes = {"both": ["corpus", "doc"], "all": ALL_SCOPES}.get(args.scope, [args.scope])
     aliases, ent_path = load_aliases(args.entities)
     if any(s.startswith("auto") for s in scopes):
         ctx.input("entities", ent_path)
@@ -255,11 +262,16 @@ def cmd_eval_retrieval(args, cfg, ctx) -> int:
                   + f"  {s['recall@5']:.3f}  {s['mrr']:.3f}")
             if "understanding" in s:
                 understanding_lines.append((tag, scope, s["understanding"]))
-    for tag, scope, u in understanding_lines[:1]:  # same parser for every index; print once
+    printed = set()
+    for tag, scope, u in understanding_lines:  # parser results don't depend on the index
+        rule = "soft" if "soft" in scope else "latest"
+        if rule in printed or scope == "auto-company":
+            continue
+        printed.add(rule)
         n = u["questions"]
-        print(f"query understanding: company detected {u['company_detected']}/{n}, correct "
-              f"{u['company_correct']}, exact {u['company_exact']}; period detected "
-              f"{u['period_detected']}/{n}, correct {u['period_correct']}")
+        print(f"query understanding ({rule} period rule): company detected {u['company_detected']}/{n}, "
+              f"correct {u['company_correct']}; period detected {u['period_detected']}/{n}, "
+              f"correct {u['period_correct']}")
     for tag, scope, u in understanding_lines:
         print(f"  {tag:15} {scope:12} answer filtered out: {u['answer_filtered_out']}/{u['questions']}")
     spath = out_dir / "summary.json"
@@ -267,6 +279,22 @@ def cmd_eval_retrieval(args, cfg, ctx) -> int:
     ctx.output("summary", spath)
     ctx.counts["summary"] = summary
     print(f"per-question results: {out_dir}")
+    return 0
+
+
+def cmd_eval_compare(args, cfg, ctx) -> int:
+    base = _data_dir(cfg) / "eval" / "retrieval"
+    run = args.run or sorted(p.name for p in base.iterdir() if p.is_dir())[-1]
+    pa = base / run / f"{args.index}-{args.a}.jsonl"
+    pb = base / run / f"{args.index}-{args.b}.jsonl"
+    ctx.input("a", pa)
+    ctx.input("b", pb)
+    a, b = load_results(pa), load_results(pb)
+    print(f"eval run {run}, index {args.index}: {args.b} (B) vs {args.a} (A), {len(a)} questions")
+    for k in (1, 3, 5, 10, 20):
+        c = compare(a, b, k)
+        ctx.counts[f"hit@{k}"] = {"wins": c.wins, "losses": c.losses, "ties": c.ties, "p": c.p_value}
+        print(c.line(args.a, args.b))
     return 0
 
 
@@ -306,6 +334,7 @@ AUDITED = {
     "index": cmd_index,
     "search": cmd_search,
     "eval-retrieval": cmd_eval_retrieval,
+    "eval-compare": cmd_eval_compare,
 }
 UNAUDITED = {"audit-verify": cmd_audit_verify, "audit-log": cmd_audit_log}
 
@@ -347,13 +376,18 @@ def build_parser() -> argparse.ArgumentParser:
     se.add_argument("--max-period", type=int, help="only documents for fiscal year <= this")
     se.add_argument("--snippet", type=int, default=110)
     se.add_argument("--auto", action="store_true", help="add company/year filters from the query text")
+    se.add_argument("--strip", action="store_true", help="with --auto: drop the company name from the scored query")
     se.add_argument("--entities", default="config/entities.toml")
     ev = add("eval-retrieval", "score retrieval against the golden set")
     ev.add_argument("--source", default="financebench")
     ev.add_argument("--index", help="one chunk tag (default: index.tags in config)")
-    ev.add_argument("--scope", choices=["corpus", "doc", "auto-company", "auto", "both", "all"],
-                    default="all")
+    ev.add_argument("--scope", choices=[*ALL_SCOPES, "both", "all"], default="all")
     ev.add_argument("--entities", default="config/entities.toml")
+    cp = add("eval-compare", "paired win/loss + sign test between two scopes of an eval run")
+    cp.add_argument("a", help="baseline scope, e.g. auto")
+    cp.add_argument("b", help="candidate scope, e.g. auto-soft")
+    cp.add_argument("--index", default="page")
+    cp.add_argument("--run", help="eval run id (default: latest)")
     add("audit-verify", "verify the audit log hash chains")
     add("audit-log", "show recent audited runs").add_argument("--last", type=int, default=20)
     return p

@@ -16,6 +16,13 @@ Scopes:
                   single-doc setting; an oracle upper bound for filtering
     auto-company  filters from query understanding: company only
     auto          filters from query understanding: company + fiscal year
+    auto-strip    as auto, and words that became filters are removed from the
+                  scored query (experiment 1b, change A)
+    auto-soft     as auto, with the softer period rule: "as of FY X" wins, and
+                  forward-looking questions admit the prior year (change B)
+    auto-strip-soft  both A and B
+    auto-stripco-soft  B, and strip only the company (year terms help locate
+                  current-year tables, so they may be worth keeping)
 
 For auto scopes we also score the query understanding itself, and count how
 often the filter wrongly excluded the answer's document ("answer_filtered_out"),
@@ -45,6 +52,7 @@ class QuestionResult:
     understanding: dict | None = None
     filter: dict | None = None
     answer_in_scope: bool = True
+    query_text: str = ""
 
     def to_dict(self) -> dict:
         d = self.__dict__.copy()
@@ -52,14 +60,34 @@ class QuestionResult:
         return d
 
 
+AUTO_SCOPES = {  # scope -> (use_period, strip_filter_terms, soft_period)
+    "auto-company": (False, False, False),
+    "auto": (True, False, False),
+    "auto-strip": (True, True, False),
+    "auto-soft": (True, False, True),
+    "auto-strip-soft": (True, True, True),
+    "auto-stripco-soft": (True, "company", True),  # strip company only, keep year terms
+}
+ALL_SCOPES = ["corpus", *AUTO_SCOPES, "doc"]
+
+
 def build_filter(item: dict, scope: str, qu: QueryUnderstanding | None):
+    """Return (filter, understanding or None, query text to score)."""
+    q = item["question"]
     if scope == "corpus":
-        return Filter(), None
+        return Filter(), None, q
     if scope == "doc":
-        return Filter(doc_ids=[item["doc_name"]]), None
-    if scope in ("auto", "auto-company"):
-        u = qu.parse(item["question"])
-        return u.to_filter(use_company=True, use_period=(scope == "auto")), u
+        return Filter(doc_ids=[item["doc_name"]]), None, q
+    if scope in AUTO_SCOPES:
+        use_period, strip, soft = AUTO_SCOPES[scope]
+        u = qu.parse(q, soft_period=soft)
+        if strip == "company":
+            text = u.residual_query(strip_company=True, strip_period=False)
+        elif strip:
+            text = u.residual_query(strip_company=True, strip_period=use_period)
+        else:
+            text = q
+        return u.to_filter(use_company=True, use_period=use_period), u, text
     raise ValueError(f"unknown scope {scope!r}")
 
 
@@ -67,8 +95,8 @@ def evaluate_question(
     retriever: Retriever, item: dict, scope: str, ks=KS, qu: QueryUnderstanding | None = None
 ) -> QuestionResult:
     relevant = sorted({(e["doc_name"], e["page_index"]) for e in item["evidence"]})
-    f, u = build_filter(item, scope, qu)
-    hits = retriever.search(item["question"], max(ks), f)
+    f, u, text = build_filter(item, scope, qu)
+    hits = retriever.search(text, max(ks), f)
     first, seen, found_at = None, set(), {}
     for h in hits:
         key = (h.doc_id, h.page_index)
@@ -83,7 +111,7 @@ def evaluate_question(
     in_scope = all(retriever.doc_in_scope(d, f) for d, _ in relevant)
     return QuestionResult(item["id"], item.get("question_type", ""), relevant, first, found_at,
                           [h.chunk_id for h in hits[:5]], u.to_dict() if u else None,
-                          f.to_dict(), in_scope)
+                          f.to_dict(), in_scope, text)
 
 
 def summarize(results: list[QuestionResult], ks=KS) -> dict:
@@ -115,7 +143,8 @@ def understanding_metrics(retriever: Retriever, golden: list[dict], results: lis
             c_exact += u["companies"] == [truth.get("company")]
         if u["period"] is not None:
             p_detect += 1
-            p_ok += u["period"] == truth.get("doc_period")
+            lo = u["min_period"] if u["min_period"] is not None else u["period"]
+            p_ok += lo <= (truth.get("doc_period") or -1) <= u["period"]
     return {
         "company_detected": c_detect, "company_correct": c_ok, "company_exact": c_exact,
         "period_detected": p_detect, "period_correct": p_ok,

@@ -148,3 +148,19 @@ def test_summarize_mrr_and_misses():
     b = QuestionResult("b", "t", [("D", 1)], None, {k: 0 for k in ks}, [])
     s = summarize([a, b])
     assert s["mrr"] == 0.25 and s["hit@1"] == 0.0 and s["hit@3"] == 0.5
+
+
+def test_auto_scope_filters_and_reports_filtered_out_answers(tmp_path):
+    from findoc.query import QueryUnderstanding
+
+    _chunks(tmp_path)
+    build_index(tmp_path, "fb", "page")
+    r = Retriever(tmp_path, "fb", "page")
+    qu = QueryUnderstanding(r.companies(), {"A": ["Alpha"], "B": ["Beta"]})
+    good = _golden("q1", "A_2018_10K", [1], "Alpha 2018 revenue")      # right company + year
+    wrong = _golden("q2", "A_2018_10K", [1], "Alpha 2022 revenue")     # wrong year filters answer out
+    results, s = evaluate(r, [good, wrong], "auto", qu)
+    assert results[0].first_rank == 1 and results[0].answer_in_scope
+    assert not results[1].answer_in_scope and results[1].first_rank is None
+    u = s["understanding"]
+    assert (u["company_correct"], u["period_correct"], u["answer_filtered_out"]) == (2, 1, 1)

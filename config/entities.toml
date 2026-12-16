@@ -1,0 +1,42 @@
+# Company aliases for query understanding (findoc/query.py).
+# Keys must match the `company` values in the index (from FinanceBench's
+# document information file). Written for ALL companies in the corpus, using
+# tickers and widely used short names, not just names that failed in eval.
+# In production this would come from a security master (CIK, ticker, LEI).
+#
+# Short or common-word aliases ("KO", "AMEX", "Block") are matched exactly as
+# written; longer multi-word aliases ignore case and punctuation.
+
+[aliases]
+"3M" = ["MMM", "3M Company"]
+"AES Corporation" = ["AES Corp"]
+"AMD" = ["Advanced Micro Devices"]
+"Activision Blizzard" = ["Activision", "ATVI"]
+"Adobe" = ["ADBE"]
+"Amazon" = ["AMZN", "Amazon.com"]
+"Amcor" = ["AMCR"]
+"American Express" = ["AMEX", "AXP", "Amex"]
+"American Water Works" = ["American Water", "AWK"]
+"Best Buy" = ["BBY"]
+"Block" = ["Block Inc", "Square", "SQ"]
+"Boeing" = ["BA"]
+"CVS Health" = ["CVS"]
+"Coca-Cola" = ["Coca Cola", "Coke", "KO"]
+"Corning" = ["GLW"]
+"Costco" = ["COST", "Costco Wholesale"]
+"Foot Locker" = ["Footlocker"]
+"General Mills" = ["GIS"]
+"JPMorgan" = ["JPMorgan Chase", "JP Morgan", "JPM"]
+"Johnson & Johnson" = ["JnJ", "J&J", "JNJ", "Johnson and Johnson"]
+"Kraft Heinz" = ["Kraft", "KHC"]
+"Lockheed Martin" = ["Lockheed", "LMT"]
+"MGM Resorts" = ["MGM", "MGM Resorts International"]
+"Microsoft" = ["MSFT"]
+"Netflix" = ["NFLX"]
+"Nike" = ["NKE"]
+"Paypal" = ["PayPal", "PYPL"]
+"PepsiCo" = ["Pepsi", "PEP"]
+"Pfizer" = ["PFE"]
+"Ulta Beauty" = ["Ulta", "ULTA"]
+"Verizon" = ["VZ"]
+"Walmart" = ["Wal-Mart", "WMT"]

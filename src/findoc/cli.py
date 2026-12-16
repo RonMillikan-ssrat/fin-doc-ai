@@ -8,7 +8,7 @@
     findoc chunk-coverage
     findoc index
     findoc search "query" [--index page] [--k 5] [--doc D] [--company C] [--max-period YYYY]
-    findoc eval-retrieval [--scope corpus|doc|both]
+    findoc eval-retrieval [--scope all|both|corpus|auto|auto-company|doc]
     findoc audit-verify
     findoc audit-log [--last N]
 
@@ -35,6 +35,7 @@ from .financebench.ingest import ingest_financebench
 from .financebench.validate import validate_local
 from .http import HttpClient
 from .index.bm25 import BM25Params
+from .query import QueryUnderstanding
 from .retrieve import Filter, Retriever, audited_search, build_index
 from .eval.retrieval import KS, evaluate, load_golden
 from .parse.run import parse_financebench
@@ -191,6 +192,14 @@ def cmd_index(args, cfg, ctx) -> int:
     return 0
 
 
+def load_aliases(path: str) -> tuple[dict, Path]:
+    p = Path(path)
+    if not p.exists():
+        return {}, p
+    with p.open("rb") as fh:
+        return tomllib.load(fh).get("aliases", {}), p
+
+
 def cmd_search(args, cfg, ctx) -> int:
     import getpass
 
@@ -198,6 +207,14 @@ def cmd_search(args, cfg, ctx) -> int:
     r = Retriever(d, args.source, args.index)
     f = Filter(doc_ids=args.doc or [], companies=args.company or [], doc_types=args.doc_type or [],
                max_period=args.max_period)
+    if args.auto:
+        u = QueryUnderstanding(r.companies(), load_aliases(args.entities)[0]).parse(args.query)
+        auto = u.to_filter()
+        f.companies = f.companies or auto.companies
+        if f.max_period is None and auto.max_period is not None:
+            f.min_period = f.max_period = auto.max_period
+        ctx.counts["understanding"] = u.to_dict()
+        print(f"understood: companies={u.companies} period={u.period} (matched {u.matched})")
     hits, rec = audited_search(r, args.query, args.k, f, d, getpass.getuser(), ctx.run_id)
     ctx.counts.update(index_id=r.index_id, hits=len(hits), query_audit_seq=rec["seq"])
     print(f"index {r.index_id} ({args.index}), {len(hits)} hits, {rec['latency_ms']} ms")
@@ -213,23 +230,38 @@ def cmd_eval_retrieval(args, cfg, ctx) -> int:
     ctx.input("golden", golden_path)
     golden = load_golden(golden_path)
     tags = [args.index] if args.index else cfg.get("index", {}).get("tags", ["page"])
-    scopes = ["corpus", "doc"] if args.scope == "both" else [args.scope]
+    scopes = {"both": ["corpus", "doc"], "all": ["corpus", "auto-company", "auto", "doc"]}.get(
+        args.scope, [args.scope])
+    aliases, ent_path = load_aliases(args.entities)
+    if any(s.startswith("auto") for s in scopes):
+        ctx.input("entities", ent_path)
     out_dir = d / "eval" / "retrieval" / ctx.run_id
     summary = {}
-    header = f"{'index':15} {'scope':7} " + " ".join(f"hit@{k:<3}" for k in KS) + "  rec@5   MRR"
+    understanding_lines = []
+    header = f"{'index':15} {'scope':12} " + " ".join(f"hit@{k:<3}" for k in KS) + "  rec@5   MRR"
     print(header)
     for tag in tags:
         r = Retriever(d, args.source, tag)
+        qu = QueryUnderstanding(r.companies(), aliases)
         for scope in scopes:
-            results, s = evaluate(r, golden, scope)
+            results, s = evaluate(r, golden, scope, qu)
             s["index_id"] = r.index_id
             summary[f"{tag}/{scope}"] = s
             path = out_dir / f"{tag}-{scope}.jsonl"
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("".join(json.dumps(x.to_dict()) + "\n" for x in results))
             ctx.output(f"{tag}-{scope}", path)
-            print(f"{tag:15} {scope:7} " + " ".join(f"{s[f'hit@{k}']:<7.3f}" for k in KS)
+            print(f"{tag:15} {scope:12} " + " ".join(f"{s[f'hit@{k}']:<7.3f}" for k in KS)
                   + f"  {s['recall@5']:.3f}  {s['mrr']:.3f}")
+            if "understanding" in s:
+                understanding_lines.append((tag, scope, s["understanding"]))
+    for tag, scope, u in understanding_lines[:1]:  # same parser for every index; print once
+        n = u["questions"]
+        print(f"query understanding: company detected {u['company_detected']}/{n}, correct "
+              f"{u['company_correct']}, exact {u['company_exact']}; period detected "
+              f"{u['period_detected']}/{n}, correct {u['period_correct']}")
+    for tag, scope, u in understanding_lines:
+        print(f"  {tag:15} {scope:12} answer filtered out: {u['answer_filtered_out']}/{u['questions']}")
     spath = out_dir / "summary.json"
     spath.write_text(json.dumps(summary, indent=1))
     ctx.output("summary", spath)
@@ -314,10 +346,14 @@ def build_parser() -> argparse.ArgumentParser:
     se.add_argument("--doc-type", action="append")
     se.add_argument("--max-period", type=int, help="only documents for fiscal year <= this")
     se.add_argument("--snippet", type=int, default=110)
+    se.add_argument("--auto", action="store_true", help="add company/year filters from the query text")
+    se.add_argument("--entities", default="config/entities.toml")
     ev = add("eval-retrieval", "score retrieval against the golden set")
     ev.add_argument("--source", default="financebench")
     ev.add_argument("--index", help="one chunk tag (default: index.tags in config)")
-    ev.add_argument("--scope", choices=["corpus", "doc", "both"], default="both")
+    ev.add_argument("--scope", choices=["corpus", "doc", "auto-company", "auto", "both", "all"],
+                    default="all")
+    ev.add_argument("--entities", default="config/entities.toml")
     add("audit-verify", "verify the audit log hash chains")
     add("audit-log", "show recent audited runs").add_argument("--last", type=int, default=20)
     return p

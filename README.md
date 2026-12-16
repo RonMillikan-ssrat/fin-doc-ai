@@ -12,7 +12,8 @@ evaluation.
 | PDF parsing (per page, parallel, incremental) + chunking (page / line-packed windows) | done |
 | Audit trail: hash-chained run records, lineage sidecars, run IDs in every manifest | done |
 | BM25 index (own implementation), retrieval API with metadata filters, query audit log, retrieval eval | done |
-| Query understanding (company / fiscal-year -> filters), dense embeddings, hybrid + rerank | next |
+| Experiment 1: query understanding (company / fiscal year -> filters) | done |
+| Dense embeddings, hybrid + rerank | next |
 | Inference gateway (vLLM on desktop GPU + hosted API) | planned |
 | Evaluation harness (retrieval recall@k, citations, numbers checked against XBRL) | planned |
 | CFPB complaints use case | planned |
@@ -45,7 +46,8 @@ findoc chunk                       # strategies in config -> data/processed/chun
 findoc chunk-coverage              # upper bound: how often evidence fits in one chunk
 findoc index                       # BM25 index per chunk set -> data/index/bm25
 findoc search "3M capital expenditure 2018" --doc 3M_2018_10K   # logged to data/audit/queries.jsonl
-findoc eval-retrieval              # hit@k / recall@k / MRR vs the golden set, corpus and doc scope
+findoc eval-retrieval              # hit@k / recall@k / MRR: corpus, auto-company, auto, doc scopes
+findoc search "3M FY2018 capital expenditure" --auto   # filters from the query text
 findoc audit-log                   # recent runs: status, command, git commit, run_id
 findoc audit-verify                # check the audit log hash chain
 FINDOC_USER_AGENT="Your Name you@example.com" pytest -m network   # live smoke test
@@ -84,6 +86,28 @@ but wrong filing (year/type), 31 right filing but wrong page, 19 hits. The
 question names the company and fiscal year ("FY2018 ... for 3M"), but BM25
 treats them as ordinary words ("fy2018" never appears in a filing). Turning
 those into metadata filters is the next measured change.
+
+### Experiment 1: company and fiscal-year filters from the query
+
+`src/findoc/query.py` resolves company names (official name, suffix-stripped
+name, and aliases in `config/entities.toml` written for all 32 companies) and
+the latest four-digit year in the question into metadata filters.
+
+| Index: page | hit@1 | hit@5 | hit@10 | hit@20 | MRR |
+|---|---|---|---|---|---|
+| corpus (no filter) | 0.087 | 0.127 | 0.160 | 0.233 | 0.109 |
+| + company filter | 0.093 | 0.187 | 0.280 | 0.407 | 0.146 |
+| + company + fiscal year | 0.113 | 0.260 | 0.427 | 0.553 | 0.193 |
+| oracle: question's own document | 0.147 | 0.347 | 0.507 | 0.627 | 0.240 |
+
+Query understanding: company detected and correct for 147/150 (the other 3
+name no company); fiscal year detected for 132, correct for 128.
+
+The year filter wrongly excluded the answer's document for 4 questions, all
+forward-looking or "as of" phrasing ("forecasting for FY2023" is answered in
+the FY2022 10-K; "as of FY2021 ... expect to pay in 2024"). The latest-year
+rule is wrong for those. Remaining gap to the oracle: 30 questions where the
+company and year match more than one filing (10-K, 10-Q, 8-K, earnings).
 
 Raw files land in `data/raw/edgar/{cik}/{accession}/`, and
 `data/raw/edgar/manifest.jsonl` records each one (URL, filing date, sha256).

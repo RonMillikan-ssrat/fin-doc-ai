@@ -127,6 +127,15 @@ class Retriever:
         self._company = np.array([c.get("company", "") for c in self.chunks])
         self._type = np.array([c.get("doc_type", "") for c in self.chunks])
         self._period = np.array([c.get("doc_period") or -1 for c in self.chunks])
+        self.docs = {c["doc_id"]: {"company": c.get("company", ""), "doc_type": c.get("doc_type", ""),
+                                   "doc_period": c.get("doc_period")} for c in self.chunks}
+
+    def companies(self) -> list[str]:
+        return sorted({d["company"] for d in self.docs.values() if d["company"]})
+
+    def doc_in_scope(self, doc_id: str, f: "Filter") -> bool:
+        m = self.mask(f)
+        return True if m is None else bool(m[self._doc == doc_id].any())
 
     @property
     def index_id(self) -> str:

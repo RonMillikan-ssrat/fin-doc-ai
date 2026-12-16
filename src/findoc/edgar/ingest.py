@@ -68,7 +68,9 @@ def list_filings(
     return filings
 
 
-def download_filings(client: EdgarClient, filings: list[Filing], data_dir: Path) -> IngestResult:
+def download_filings(
+    client: EdgarClient, filings: list[Filing], data_dir: Path, run_id: str | None = None
+) -> IngestResult:
     root = data_dir / "raw" / "edgar"
     manifest = Manifest(root / "manifest.jsonl", key="accession")
     result = IngestResult()
@@ -89,6 +91,7 @@ def download_filings(client: EdgarClient, filings: list[Filing], data_dir: Path)
             "bytes": len(body),
             "sha256": sha256(body),
             "fetched_at": utc_now(),
+            "run_id": run_id,
         }
         manifest.append(record)
         result.downloaded.append(f.accession)

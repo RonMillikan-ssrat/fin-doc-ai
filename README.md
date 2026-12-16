@@ -10,6 +10,7 @@ evaluation.
 | FinanceBench golden set + source PDFs (pinned commit, page-index validation) | done |
 | 8-K exhibits (EX-99 press releases) | planned |
 | PDF parsing (per page, parallel, incremental) + chunking (page / line-packed windows) | done |
+| Audit trail: hash-chained run records, lineage sidecars, run IDs in every manifest | done |
 | Hybrid index + retrieval API (point-in-time filters) | next |
 | Inference gateway (vLLM on desktop GPU + hosted API) | planned |
 | Evaluation harness (retrieval recall@k, citations, numbers checked against XBRL) | planned |
@@ -41,6 +42,8 @@ findoc validate-golden             # every evidence page found at its stated (ze
 findoc parse-financebench          # PDFs -> data/processed/pages (per-page JSONL)
 findoc chunk                       # strategies in config -> data/processed/chunks
 findoc chunk-coverage              # upper bound: how often evidence fits in one chunk
+findoc audit-log                   # recent runs: status, command, git commit, run_id
+findoc audit-verify                # check the audit log hash chain
 FINDOC_USER_AGENT="Your Name you@example.com" pytest -m network   # live smoke test
 ```
 
@@ -63,6 +66,20 @@ what step 4 measures.
 
 Raw files land in `data/raw/edgar/{cik}/{accession}/`, and
 `data/raw/edgar/manifest.jsonl` records each one (URL, filing date, sha256).
+
+## Record keeping and audit trail
+
+| Record | Where | What it proves |
+|---|---|---|
+| Run record (one per command, success or failure) | `data/audit/runs.jsonl` | who, when, which command/config/git commit/package versions, input and output fingerprints, counts |
+| Hash chain over run records | `seq`, `prev_hash`, `record_hash` fields | any edit, deletion, insertion or reordering is detected by `findoc audit-verify` |
+| Raw file manifests | `data/raw/*/manifest.jsonl` | URL, download time, sha256 and run_id for every source file |
+| Parse metadata | `data/processed/pages/*/*.meta.json` | source sha256, extractor version, run_id |
+| Chunk lineage | `data/processed/chunks/*/*.lineage.json` | per document: pages sha256, source sha256, parse run_id; chunk file sha256 and run_id |
+
+The SEC User-Agent (contains an email address) is stored only as a hash in
+run records. The hash chain shows tampering; it does not prevent it. In
+production the log would also go to write-once storage (e.g. S3 Object Lock).
 
 ## Machines
 

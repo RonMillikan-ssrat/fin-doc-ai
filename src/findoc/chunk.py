@@ -12,11 +12,12 @@ gives the same ids and downstream indexes can be diffed.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from .storage import atomic_write
+from .storage import atomic_write, utc_now
 
 
 @dataclass(frozen=True)
@@ -105,19 +106,45 @@ def chunk_page(page: dict, meta: dict, strategy: str, size: int = 0, overlap: in
     ]
 
 
-def chunk_corpus(data_dir: Path, source: str, strategy: str, size: int = 0, overlap: int = 0) -> tuple[Path, int]:
-    """Chunk every parsed document of a source into one JSONL file."""
+def chunk_corpus(
+    data_dir: Path, source: str, strategy: str, size: int = 0, overlap: int = 0, run_id: str | None = None
+) -> tuple[Path, int]:
+    """Chunk every parsed document of a source into one JSONL file, plus a lineage sidecar.
+
+    {tag}.lineage.json lists, for every input document, the parsed-pages file
+    checksum and the raw source checksum, so any chunk traces back to the exact
+    downloaded bytes and the run that produced each stage.
+    """
     pages_dir = data_dir / "processed" / "pages" / source
     tag = strategy_tag(strategy, size, overlap)
     out = data_dir / "processed" / "chunks" / source / f"{tag}.jsonl"
-    lines, n = [], 0
+    lines, n, inputs = [], 0, []
     for meta_path in sorted(pages_dir.glob("*.meta.json")):
         meta = json.loads(meta_path.read_text())
         pages_path = pages_dir / f"{meta['doc_id']}.jsonl"
+        pages_bytes = pages_path.read_bytes()
+        inputs.append({
+            "doc_id": meta["doc_id"],
+            "pages_sha256": hashlib.sha256(pages_bytes).hexdigest(),
+            "source_sha256": meta["source_sha256"],
+            "extractor": meta["extractor"],
+            "parse_run_id": meta.get("run_id"),
+        })
         with pages_path.open() as fh:
             for line in fh:
                 for c in chunk_page(json.loads(line), meta, strategy, size, overlap):
                     lines.append(json.dumps(c.to_dict(), ensure_ascii=False))
                     n += 1
-    atomic_write(out, ("\n".join(lines) + "\n").encode("utf-8"))
+    body = ("\n".join(lines) + "\n").encode("utf-8")
+    atomic_write(out, body)
+    lineage = {
+        "output": out.name,
+        "output_sha256": hashlib.sha256(body).hexdigest(),
+        "chunks": n,
+        "strategy": strategy, "size": size, "overlap": overlap, "tag": tag,
+        "run_id": run_id,
+        "created_at": utc_now(),
+        "inputs": inputs,
+    }
+    atomic_write(out.with_name(f"{tag}.lineage.json"), json.dumps(lineage, indent=1).encode())
     return out, n

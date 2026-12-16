@@ -47,6 +47,7 @@ def parse_financebench(
     workers: int = 1,
     extract: Callable[[Path], list[str]] = extract_pdf_pages,
     version: str | None = None,
+    run_id: str | None = None,
 ) -> ParseResult:
     version = version or extractor_version()
     raw_root = data_dir / "raw" / "financebench"
@@ -102,6 +103,7 @@ def parse_financebench(
             "doc_type": rec.get("doc_type", ""),
             "doc_period": rec.get("doc_period"),
             "parsed_at": utc_now(),
+            "run_id": run_id,
         }
         atomic_write(out_root / f"{doc}.meta.json", json.dumps(meta, indent=1).encode())
         res.parsed.append(doc)

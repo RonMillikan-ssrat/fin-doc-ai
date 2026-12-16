@@ -42,7 +42,7 @@ class FinanceBenchResult:
     golden_path: Path | None = None
 
 
-def _fetch(client, manifest, root: Path, ref: str, rel: str, url: str, res, extra=None, check=None):
+def _fetch(client, manifest, root: Path, ref: str, rel: str, url: str, res, extra=None, check=None, run_id=None):
     key = f"{ref}/{rel}"
     if key in manifest:
         res.skipped.append(key)
@@ -57,7 +57,7 @@ def _fetch(client, manifest, root: Path, ref: str, rel: str, url: str, res, extr
         return None
     atomic_write(root / key, body)
     manifest.append(
-        {"key": key, "url": url, "bytes": len(body), "sha256": sha256(body), "fetched_at": utc_now()}
+        {"key": key, "url": url, "bytes": len(body), "sha256": sha256(body), "fetched_at": utc_now(), "run_id": run_id}
         | (extra or {})
     )
     res.downloaded.append(key)
@@ -70,13 +70,15 @@ def _check_pdf(body: bytes) -> None:
         raise ValueError(f"not a PDF (starts with {body[:20]!r})")
 
 
-def ingest_financebench(client: HttpClient, data_dir: Path, ref: str) -> FinanceBenchResult:
+def ingest_financebench(
+    client: HttpClient, data_dir: Path, ref: str, run_id: str | None = None
+) -> FinanceBenchResult:
     root = data_dir / "raw" / "financebench"
     manifest = Manifest(root / "manifest.jsonl", key="key")
     res = FinanceBenchResult()
 
-    q_bytes = _fetch(client, manifest, root, ref, f"data/{QUESTIONS_FILE}", data_url(ref, QUESTIONS_FILE), res)
-    d_bytes = _fetch(client, manifest, root, ref, f"data/{DOCINFO_FILE}", data_url(ref, DOCINFO_FILE), res)
+    q_bytes = _fetch(client, manifest, root, ref, f"data/{QUESTIONS_FILE}", data_url(ref, QUESTIONS_FILE), res, run_id=run_id)
+    d_bytes = _fetch(client, manifest, root, ref, f"data/{DOCINFO_FILE}", data_url(ref, DOCINFO_FILE), res, run_id=run_id)
     if q_bytes is None or d_bytes is None:
         return res  # cannot continue without the question/doc metadata
 
@@ -95,7 +97,7 @@ def ingest_financebench(client: HttpClient, data_dir: Path, ref: str) -> Finance
         }
         body = _fetch(
             client, manifest, root, ref, f"pdfs/{name}.pdf", pdf_url(ref, name), res,
-            extra=extra, check=_check_pdf,
+            extra=extra, check=_check_pdf, run_id=run_id,
         )
         if body is not None:
             available.add(name)

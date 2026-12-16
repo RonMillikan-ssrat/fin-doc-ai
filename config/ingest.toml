@@ -21,3 +21,15 @@ end_date = "2023-12-31"
 # Pinned commit of github.com/patronus-ai/financebench (CC-BY-NC-4.0).
 ref = "cc39aeb4afdf33909ee1412188bf89035950c2eb"
 max_requests_per_sec = 4
+
+[parse]
+workers = 4                     # parallel PDF parsing processes; ~1 per CPU core
+
+[chunk]
+# Each entry produces data/processed/chunks/{source}/{tag}.jsonl.
+# Step 4's eval decides which works best; these are the starting candidates.
+strategies = [
+    { strategy = "page" },
+    { strategy = "window", size = 300, overlap = 50 },
+    { strategy = "window", size = 150, overlap = 30 },
+]

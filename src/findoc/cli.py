@@ -3,6 +3,9 @@
     findoc ingest-edgar [--config config/ingest.toml] [--dry-run]
     findoc ingest-financebench [--config config/ingest.toml]
     findoc validate-golden [--config config/ingest.toml]
+    findoc parse-financebench [--workers N]
+    findoc chunk [--strategy page|window --size N --overlap N]
+    findoc chunk-coverage
 """
 from __future__ import annotations
 
@@ -18,6 +21,9 @@ from .edgar.ingest import download_filings, list_filings
 from .financebench.ingest import ingest_financebench
 from .financebench.validate import validate_local
 from .http import HttpClient
+from .chunk import chunk_corpus
+from .eval.coverage import coverage_files
+from .parse.run import parse_financebench
 
 
 def load_config(path: Path) -> dict:
@@ -84,6 +90,45 @@ def cmd_validate_golden(args: argparse.Namespace) -> int:
     return 0 if rep.ok else 1
 
 
+def cmd_parse_financebench(args: argparse.Namespace) -> int:
+    import time
+
+    cfg = load_config(Path(args.config))
+    workers = args.workers or cfg.get("parse", {}).get("workers", 1)
+    t0 = time.monotonic()
+    res = parse_financebench(Path(cfg["ingest"]["data_dir"]), cfg["financebench"]["ref"], workers=workers)
+    print(f"parsed={len(res.parsed)} skipped={len(res.skipped)} failed={len(res.failed)} "
+          f"pages={res.pages} empty_pages={res.empty_pages} workers={workers} "
+          f"elapsed={time.monotonic() - t0:.0f}s")
+    for doc, err in res.failed:
+        print(f"  FAILED {doc}: {err}")
+    return 1 if res.failed else 0
+
+
+def cmd_chunk(args: argparse.Namespace) -> int:
+    cfg = load_config(Path(args.config))
+    data_dir = Path(cfg["ingest"]["data_dir"])
+    specs = cfg.get("chunk", {}).get("strategies", [{"strategy": "page"}])
+    if args.strategy:
+        specs = [{"strategy": args.strategy, "size": args.size, "overlap": args.overlap}]
+    for spec in specs:
+        out, n = chunk_corpus(data_dir, args.source, spec["strategy"], spec.get("size", 0), spec.get("overlap", 0))
+        print(f"{out}: {n} chunks")
+    return 0
+
+
+def cmd_chunk_coverage(args: argparse.Namespace) -> int:
+    cfg = load_config(Path(args.config))
+    data_dir = Path(cfg["ingest"]["data_dir"])
+    paths = sorted((data_dir / "processed" / "chunks" / args.source).glob("*.jsonl"))
+    if not paths:
+        print("no chunk files; run `findoc chunk` first")
+        return 1
+    for rep in coverage_files(data_dir / "golden" / "financebench.jsonl", paths):
+        print(rep.line())
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="findoc")
     p.add_argument("-v", "--verbose", action="store_true")
@@ -98,6 +143,21 @@ def main(argv: list[str] | None = None) -> int:
     vg = sub.add_parser("validate-golden", help="check evidence page indexes against local PDFs")
     vg.add_argument("--config", default="config/ingest.toml")
     vg.set_defaults(func=cmd_validate_golden)
+    pf = sub.add_parser("parse-financebench", help="extract per-page text from FinanceBench PDFs")
+    pf.add_argument("--config", default="config/ingest.toml")
+    pf.add_argument("--workers", type=int, default=0, help="processes (default: parse.workers in config)")
+    pf.set_defaults(func=cmd_parse_financebench)
+    ch = sub.add_parser("chunk", help="chunk parsed pages (strategies from config unless --strategy)")
+    ch.add_argument("--config", default="config/ingest.toml")
+    ch.add_argument("--source", default="financebench")
+    ch.add_argument("--strategy", choices=["page", "window"])
+    ch.add_argument("--size", type=int, default=300)
+    ch.add_argument("--overlap", type=int, default=50)
+    ch.set_defaults(func=cmd_chunk)
+    cc = sub.add_parser("chunk-coverage", help="how often golden evidence fits inside one chunk")
+    cc.add_argument("--config", default="config/ingest.toml")
+    cc.add_argument("--source", default="financebench")
+    cc.set_defaults(func=cmd_chunk_coverage)
     args = p.parse_args(argv)
     logging.basicConfig(
         level=logging.INFO if args.verbose else logging.WARNING,

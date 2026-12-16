@@ -40,7 +40,7 @@ from .storage import utc_now
 
 GENESIS = "GENESIS"
 REDACT_KEYS = {"user_agent"}  # contains a personal email address
-PACKAGES = ("findoc", "pypdf", "requests", "cryptography")
+PACKAGES = ("findoc", "pypdf", "requests", "cryptography", "numpy", "scipy")
 
 
 def canonical(obj) -> bytes:

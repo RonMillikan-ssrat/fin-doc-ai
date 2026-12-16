@@ -11,7 +11,8 @@ evaluation.
 | 8-K exhibits (EX-99 press releases) | planned |
 | PDF parsing (per page, parallel, incremental) + chunking (page / line-packed windows) | done |
 | Audit trail: hash-chained run records, lineage sidecars, run IDs in every manifest | done |
-| Hybrid index + retrieval API (point-in-time filters) | next |
+| BM25 index (own implementation), retrieval API with metadata filters, query audit log, retrieval eval | done |
+| Query understanding (company / fiscal-year -> filters), dense embeddings, hybrid + rerank | next |
 | Inference gateway (vLLM on desktop GPU + hosted API) | planned |
 | Evaluation harness (retrieval recall@k, citations, numbers checked against XBRL) | planned |
 | CFPB complaints use case | planned |
@@ -42,6 +43,9 @@ findoc validate-golden             # every evidence page found at its stated (ze
 findoc parse-financebench          # PDFs -> data/processed/pages (per-page JSONL)
 findoc chunk                       # strategies in config -> data/processed/chunks
 findoc chunk-coverage              # upper bound: how often evidence fits in one chunk
+findoc index                       # BM25 index per chunk set -> data/index/bm25
+findoc search "3M capital expenditure 2018" --doc 3M_2018_10K   # logged to data/audit/queries.jsonl
+findoc eval-retrieval              # hit@k / recall@k / MRR vs the golden set, corpus and doc scope
 findoc audit-log                   # recent runs: status, command, git commit, run_id
 findoc audit-verify                # check the audit log hash chain
 FINDOC_USER_AGENT="Your Name you@example.com" pytest -m network   # live smoke test
@@ -63,6 +67,23 @@ chunk on the evidence page; see `src/findoc/eval/coverage.py`):
 Smaller chunks split the evidence (median passage ~1,000 characters, often a
 whole financial table). Whether their retrieval precision makes up for that is
 what step 4 measures.
+
+BM25 baseline (150 questions; relevance = an evidence page in the top k):
+
+| Index | Scope | hit@1 | hit@5 | hit@10 | hit@20 | MRR |
+|---|---|---|---|---|---|---|
+| page | corpus | 0.087 | 0.127 | 0.160 | 0.233 | 0.109 |
+| page | doc | 0.147 | 0.347 | 0.507 | 0.627 | 0.240 |
+| window-300-50 | corpus | 0.080 | 0.107 | 0.140 | 0.220 | 0.102 |
+| window-300-50 | doc | 0.167 | 0.333 | 0.467 | 0.553 | 0.247 |
+| window-150-30 | corpus | 0.080 | 0.113 | 0.120 | 0.173 | 0.100 |
+| window-150-30 | doc | 0.167 | 0.307 | 0.453 | 0.553 | 0.245 |
+
+Top-1 diagnosis, page index, corpus scope: 66 wrong company, 34 right company
+but wrong filing (year/type), 31 right filing but wrong page, 19 hits. The
+question names the company and fiscal year ("FY2018 ... for 3M"), but BM25
+treats them as ordinary words ("fy2018" never appears in a filing). Turning
+those into metadata filters is the next measured change.
 
 Raw files land in `data/raw/edgar/{cik}/{accession}/`, and
 `data/raw/edgar/manifest.jsonl` records each one (URL, filing date, sha256).

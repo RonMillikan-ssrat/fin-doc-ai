@@ -6,6 +6,9 @@
     findoc parse-financebench [--workers N]
     findoc chunk [--strategy page|window --size N --overlap N]
     findoc chunk-coverage
+    findoc index
+    findoc search "query" [--index page] [--k 5] [--doc D] [--company C] [--max-period YYYY]
+    findoc eval-retrieval [--scope corpus|doc|both]
     findoc audit-verify
     findoc audit-log [--last N]
 
@@ -16,6 +19,7 @@ in data/audit/runs.jsonl per invocation, success or failure.
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import sys
 import tomllib
@@ -30,6 +34,9 @@ from .eval.coverage import THRESHOLDS, coverage_files
 from .financebench.ingest import ingest_financebench
 from .financebench.validate import validate_local
 from .http import HttpClient
+from .index.bm25 import BM25Params
+from .retrieve import Filter, Retriever, audited_search, build_index
+from .eval.retrieval import KS, evaluate, load_golden
 from .parse.run import parse_financebench
 
 REPO_DIR = Path(__file__).resolve().parents[2]  # src/findoc/cli.py -> repo root
@@ -169,15 +176,80 @@ def cmd_chunk_coverage(args, cfg, ctx) -> int:
     return 0
 
 
+def cmd_index(args, cfg, ctx) -> int:
+    d = _data_dir(cfg)
+    params = BM25Params(**cfg.get("bm25", {}))
+    tags = [args.tag] if args.tag else cfg.get("index", {}).get("tags", ["page"])
+    for tag in tags:
+        chunk_file = d / "processed" / "chunks" / args.source / f"{tag}.jsonl"
+        ctx.input(tag, chunk_file)
+        info = build_index(d, args.source, tag, params, run_id=ctx.run_id)
+        ctx.output(f"{tag}/index.json", d / "index" / "bm25" / args.source / tag / "index.json")
+        ctx.counts[tag] = {k: info[k] for k in ("index_id", "n_chunks", "vocab_size", "build_seconds")}
+        print(f"{tag:15} {info['index_id']}  chunks={info['n_chunks']} vocab={info['vocab_size']} "
+              f"built in {info['build_seconds']}s")
+    return 0
+
+
+def cmd_search(args, cfg, ctx) -> int:
+    import getpass
+
+    d = _data_dir(cfg)
+    r = Retriever(d, args.source, args.index)
+    f = Filter(doc_ids=args.doc or [], companies=args.company or [], doc_types=args.doc_type or [],
+               max_period=args.max_period)
+    hits, rec = audited_search(r, args.query, args.k, f, d, getpass.getuser(), ctx.run_id)
+    ctx.counts.update(index_id=r.index_id, hits=len(hits), query_audit_seq=rec["seq"])
+    print(f"index {r.index_id} ({args.index}), {len(hits)} hits, {rec['latency_ms']} ms")
+    for h in hits:
+        snippet = " ".join(h.text.split())[: args.snippet]
+        print(f"{h.rank:3d}  {h.score:8.3f}  {h.citation():32}  {snippet}")
+    return 0
+
+
+def cmd_eval_retrieval(args, cfg, ctx) -> int:
+    d = _data_dir(cfg)
+    golden_path = d / "golden" / "financebench.jsonl"
+    ctx.input("golden", golden_path)
+    golden = load_golden(golden_path)
+    tags = [args.index] if args.index else cfg.get("index", {}).get("tags", ["page"])
+    scopes = ["corpus", "doc"] if args.scope == "both" else [args.scope]
+    out_dir = d / "eval" / "retrieval" / ctx.run_id
+    summary = {}
+    header = f"{'index':15} {'scope':7} " + " ".join(f"hit@{k:<3}" for k in KS) + "  rec@5   MRR"
+    print(header)
+    for tag in tags:
+        r = Retriever(d, args.source, tag)
+        for scope in scopes:
+            results, s = evaluate(r, golden, scope)
+            s["index_id"] = r.index_id
+            summary[f"{tag}/{scope}"] = s
+            path = out_dir / f"{tag}-{scope}.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("".join(json.dumps(x.to_dict()) + "\n" for x in results))
+            ctx.output(f"{tag}-{scope}", path)
+            print(f"{tag:15} {scope:7} " + " ".join(f"{s[f'hit@{k}']:<7.3f}" for k in KS)
+                  + f"  {s['recall@5']:.3f}  {s['mrr']:.3f}")
+    spath = out_dir / "summary.json"
+    spath.write_text(json.dumps(summary, indent=1))
+    ctx.output("summary", spath)
+    ctx.counts["summary"] = summary
+    print(f"per-question results: {out_dir}")
+    return 0
+
+
 def cmd_audit_verify(args, cfg) -> int:
-    path = _data_dir(cfg) / "audit" / "runs.jsonl"
-    res = verify_chain(path)
-    if res.ok:
-        print(f"audit log OK: {res.records} records, hash chain intact ({path})")
-        return 0
-    print(f"audit log BROKEN at line {res.bad_line}: {res.reason} "
-          f"({res.records} records verified before it)")
-    return 1
+    rc = 0
+    for name in ("runs.jsonl", "queries.jsonl"):
+        path = _data_dir(cfg) / "audit" / name
+        res = verify_chain(path)
+        if res.ok:
+            print(f"{name}: OK, {res.records} records, hash chain intact")
+        else:
+            print(f"{name}: BROKEN at line {res.bad_line}: {res.reason} "
+                  f"({res.records} records verified before it)")
+            rc = 1
+    return rc
 
 
 def cmd_audit_log(args, cfg) -> int:
@@ -199,6 +271,9 @@ AUDITED = {
     "parse-financebench": cmd_parse_financebench,
     "chunk": cmd_chunk,
     "chunk-coverage": cmd_chunk_coverage,
+    "index": cmd_index,
+    "search": cmd_search,
+    "eval-retrieval": cmd_eval_retrieval,
 }
 UNAUDITED = {"audit-verify": cmd_audit_verify, "audit-log": cmd_audit_log}
 
@@ -226,7 +301,24 @@ def build_parser() -> argparse.ArgumentParser:
     ch.add_argument("--overlap", type=int, default=50)
     add("chunk-coverage", "how often golden evidence fits inside one chunk").add_argument(
         "--source", default="financebench")
-    add("audit-verify", "verify the audit log hash chain")
+    ix = add("index", "build BM25 indexes for chunk sets")
+    ix.add_argument("--source", default="financebench")
+    ix.add_argument("--tag", help="one chunk tag (default: index.tags in config)")
+    se = add("search", "search an index (logged to the query audit log)")
+    se.add_argument("query")
+    se.add_argument("--source", default="financebench")
+    se.add_argument("--index", default="page", help="chunk tag of the index")
+    se.add_argument("--k", type=int, default=5)
+    se.add_argument("--doc", action="append", help="restrict to doc_id (repeatable)")
+    se.add_argument("--company", action="append")
+    se.add_argument("--doc-type", action="append")
+    se.add_argument("--max-period", type=int, help="only documents for fiscal year <= this")
+    se.add_argument("--snippet", type=int, default=110)
+    ev = add("eval-retrieval", "score retrieval against the golden set")
+    ev.add_argument("--source", default="financebench")
+    ev.add_argument("--index", help="one chunk tag (default: index.tags in config)")
+    ev.add_argument("--scope", choices=["corpus", "doc", "both"], default="both")
+    add("audit-verify", "verify the audit log hash chains")
     add("audit-log", "show recent audited runs").add_argument("--last", type=int, default=20)
     return p
 

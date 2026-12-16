@@ -145,4 +145,4 @@ def test_cli_failed_command_is_audited_and_chain_verifies(tmp_path, capsys):
     assert main(["audit-verify", "--config", str(cfg)]) == 0
     (rec,) = AuditLog(tmp_path / "data/audit/runs.jsonl").records()
     assert rec["command"] == "chunk-coverage" and rec["status"] == "failed"
-    assert "audit log OK: 1 records" in capsys.readouterr().out
+    assert "runs.jsonl: OK, 1 records" in capsys.readouterr().out

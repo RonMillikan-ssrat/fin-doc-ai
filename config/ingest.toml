@@ -33,3 +33,11 @@ strategies = [
     { strategy = "window", size = 300, overlap = 50 },
     { strategy = "window", size = 150, overlap = 30 },
 ]
+
+[index]
+# Chunk sets to index with BM25 (tags from [chunk]).
+tags = ["page", "window-300-50", "window-150-30"]
+
+[bm25]
+k1 = 1.5                        # term-frequency saturation
+b = 0.75                        # length normalization (0 = none, 1 = full)

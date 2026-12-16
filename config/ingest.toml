@@ -41,3 +41,13 @@ tags = ["page", "window-300-50", "window-150-30"]
 [bm25]
 k1 = 1.5                        # term-frequency saturation
 b = 0.75                        # length normalization (0 = none, 1 = full)
+
+[dense]
+# Embedding model for experiment 2. bge-m3: 1024-d, 8192-token limit, MIT, no
+# query prefix. Pin `revision` to a commit hash for full reproducibility.
+name = "BAAI/bge-m3"
+max_seq_length = 2048
+fp16 = true
+
+[hybrid]
+k_rrf = 60                      # reciprocal rank fusion constant (Cormack et al., 2009)

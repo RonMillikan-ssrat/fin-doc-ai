@@ -110,25 +110,17 @@ class Hit:
         return f"{self.doc_id}, page {self.page_index + 1}"  # human page numbers are 1-based
 
 
-class Retriever:
-    def __init__(self, data_dir: Path, source: str, tag: str, verify: bool = True):
-        self.dir = index_dir(data_dir, source, tag)
-        self.info = json.loads((self.dir / "index.json").read_text())
-        chunk_path = data_dir / self.info["chunk_file"]
-        if verify and file_sha256(chunk_path) != self.info["chunk_sha256"]:
-            raise StaleIndexError(
-                f"{chunk_path} changed since index {self.info['index_id']} was built; rebuild the index"
-            )
-        self.index = BM25Index.load(self.dir, BM25Params(**self.info["params"]))
-        self.chunks = _read_chunks(chunk_path)
-        if len(self.chunks) != self.index.n_docs:
-            raise StaleIndexError("chunk count does not match index")
-        self._doc = np.array([c["doc_id"] for c in self.chunks])
-        self._company = np.array([c.get("company", "") for c in self.chunks])
-        self._type = np.array([c.get("doc_type", "") for c in self.chunks])
-        self._period = np.array([c.get("doc_period") or -1 for c in self.chunks])
+class ChunkSet:
+    """Chunk metadata shared by every retriever: filtering masks and hit construction."""
+
+    def __init__(self, chunks: list[dict]):
+        self.chunks = chunks
+        self._doc = np.array([c["doc_id"] for c in chunks])
+        self._company = np.array([c.get("company", "") for c in chunks])
+        self._type = np.array([c.get("doc_type", "") for c in chunks])
+        self._period = np.array([c.get("doc_period") or -1 for c in chunks])
         self.docs = {c["doc_id"]: {"company": c.get("company", ""), "doc_type": c.get("doc_type", ""),
-                                   "doc_period": c.get("doc_period")} for c in self.chunks}
+                                   "doc_period": c.get("doc_period")} for c in chunks}
 
     def companies(self) -> list[str]:
         return sorted({d["company"] for d in self.docs.values() if d["company"]})
@@ -136,10 +128,6 @@ class Retriever:
     def doc_in_scope(self, doc_id: str, f: "Filter") -> bool:
         m = self.mask(f)
         return True if m is None else bool(m[self._doc == doc_id].any())
-
-    @property
-    def index_id(self) -> str:
-        return self.info["index_id"]
 
     def mask(self, f: Filter) -> np.ndarray | None:
         if f.is_empty():
@@ -157,14 +145,46 @@ class Retriever:
             m &= (self._period >= 0) & (self._period <= f.max_period)
         return m
 
+    def hit(self, i: int, rank: int, score: float) -> Hit:
+        c = self.chunks[i]
+        return Hit(rank, round(score, 4), c["chunk_id"], c["doc_id"], c["page_index"],
+                   c.get("company", ""), c.get("doc_type", ""), c.get("doc_period"), c["text"])
+
+
+def load_verified_chunks(data_dir: Path, info: dict) -> list[dict]:
+    """Load the chunk file an index was built from, refusing if it has changed since."""
+    chunk_path = data_dir / info["chunk_file"]
+    if file_sha256(chunk_path) != info["chunk_sha256"]:
+        raise StaleIndexError(
+            f"{chunk_path} changed since index {info['index_id']} was built; rebuild the index"
+        )
+    return _read_chunks(chunk_path)
+
+
+class Retriever(ChunkSet):
+    """BM25 retriever."""
+
+    kind = "bm25"
+
+    def __init__(self, data_dir: Path, source: str, tag: str, verify: bool = True):
+        self.dir = index_dir(data_dir, source, tag)
+        self.info = json.loads((self.dir / "index.json").read_text())
+        chunks = load_verified_chunks(data_dir, self.info) if verify else _read_chunks(
+            data_dir / self.info["chunk_file"])
+        self.index = BM25Index.load(self.dir, BM25Params(**self.info["params"]))
+        if len(chunks) != self.index.n_docs:
+            raise StaleIndexError("chunk count does not match index")
+        super().__init__(chunks)
+
+    @property
+    def index_id(self) -> str:
+        return self.info["index_id"]
+
+    def ranked(self, query: str, k: int, f: Filter | None = None) -> list[tuple[int, float]]:
+        return self.index.top_k(query, k, self.mask(f or Filter()))
+
     def search(self, query: str, k: int = 10, f: Filter | None = None) -> list[Hit]:
-        f = f or Filter()
-        hits = []
-        for rank, (i, score) in enumerate(self.index.top_k(query, k, self.mask(f)), 1):
-            c = self.chunks[i]
-            hits.append(Hit(rank, round(score, 4), c["chunk_id"], c["doc_id"], c["page_index"],
-                            c.get("company", ""), c.get("doc_type", ""), c.get("doc_period"), c["text"]))
-        return hits
+        return [self.hit(i, rank, s) for rank, (i, s) in enumerate(self.ranked(query, k, f), 1)]
 
 
 def audited_search(

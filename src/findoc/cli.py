@@ -9,7 +9,8 @@
     findoc index
     findoc search "query" [--index page] [--k 5] [--doc D] [--company C] [--max-period YYYY]
     findoc eval-retrieval [--scope all|both|corpus|auto|auto-company|doc]
-    findoc eval-compare auto auto-soft [--index page] [--run RUN_ID]
+    findoc eval-compare bm25:auto-soft hybrid:auto-soft [--index page] [--run RUN_ID]
+    findoc embed [--tag page] [--device cuda] [--batch 16]      (GPU machine)
     findoc audit-verify
     findoc audit-log [--last N]
 
@@ -36,6 +37,7 @@ from .financebench.ingest import ingest_financebench
 from .financebench.validate import validate_local
 from .http import HttpClient
 from .index.bm25 import BM25Params
+from .dense import DenseRetriever, HybridRetriever, ModelSpec, build_dense_index
 from .query import QueryUnderstanding
 from .retrieve import Filter, Retriever, audited_search, build_index
 from .eval.compare import compare, load_results
@@ -206,7 +208,14 @@ def cmd_search(args, cfg, ctx) -> int:
     import getpass
 
     d = _data_dir(cfg)
-    r = Retriever(d, args.source, args.index)
+    encoder = None
+    if args.retriever in ("dense", "hybrid"):
+        from .dense import SentenceTransformerEncoder
+        encoder = SentenceTransformerEncoder(model_spec(cfg), device="cpu")
+    loaded = load_retrievers(d, args.source, args.index, cfg, [args.retriever], encoder=encoder)
+    if args.retriever not in loaded:
+        return 1
+    r = loaded[args.retriever]
     f = Filter(doc_ids=args.doc or [], companies=args.company or [], doc_types=args.doc_type or [],
                max_period=args.max_period)
     text = args.query
@@ -225,10 +234,61 @@ def cmd_search(args, cfg, ctx) -> int:
     hits, rec = audited_search(r, text, args.k, f, d, getpass.getuser(), ctx.run_id,
                                original_query=args.query)
     ctx.counts.update(index_id=r.index_id, hits=len(hits), query_audit_seq=rec["seq"])
-    print(f"index {r.index_id} ({args.index}), {len(hits)} hits, {rec['latency_ms']} ms")
+    print(f"{args.retriever} index {r.index_id} ({args.index}), {len(hits)} hits, {rec['latency_ms']} ms")
     for h in hits:
         snippet = " ".join(h.text.split())[: args.snippet]
         print(f"{h.rank:3d}  {h.score:8.3f}  {h.citation():32}  {snippet}")
+    return 0
+
+
+def model_spec(cfg: dict) -> ModelSpec:
+    return ModelSpec(**cfg.get("dense", {}))
+
+
+def load_retrievers(d: Path, source: str, tag: str, cfg: dict, wanted: list[str], encoder=None) -> dict:
+    """Load the requested retrievers for one chunk set; skip dense/hybrid if not embedded yet."""
+    out = {}
+    bm25 = Retriever(d, source, tag) if {"bm25", "hybrid"} & set(wanted) else None
+    if "bm25" in wanted:
+        out["bm25"] = bm25
+    if {"dense", "hybrid"} & set(wanted):
+        spec = model_spec(cfg)
+        dpath = d / "index" / "dense" / source / tag / spec.slug / "index.json"
+        if not dpath.exists():
+            print(f"  (no dense index for {tag} with {spec.name}; run `findoc embed` on the GPU machine)")
+            return out
+        dense = DenseRetriever(d, source, tag, spec, encoder=encoder)
+        if "dense" in wanted:
+            out["dense"] = dense
+        if "hybrid" in wanted:
+            out["hybrid"] = HybridRetriever(bm25, dense, k_rrf=cfg.get("hybrid", {}).get("k_rrf", 60))
+    return out
+
+
+def cmd_embed(args, cfg, ctx) -> int:
+    from .dense import SentenceTransformerEncoder
+
+    d = _data_dir(cfg)
+    spec = model_spec(cfg)
+    tags = [args.tag] if args.tag else cfg.get("index", {}).get("tags", ["page"])
+    golden_path = d / "golden" / "financebench.jsonl"
+    golden = [g for g in load_golden(golden_path) if g.get("usable", True)] if golden_path.exists() else None
+    encoder = SentenceTransformerEncoder(spec, device=args.device)
+    print(f"model {spec.name} on {encoder.device} {encoder.describe().get('gpu', '')}, "
+          f"max_seq_length={spec.max_seq_length}, fp16={spec.fp16 and encoder.device == 'cuda'}")
+    for tag in tags:
+        chunk_file = d / "processed" / "chunks" / args.source / f"{tag}.jsonl"
+        ctx.input(tag, chunk_file)
+        info = build_dense_index(d, args.source, tag, encoder, spec, golden=golden,
+                                 batch_size=args.batch, run_id=ctx.run_id)
+        out = d / "index" / "dense" / args.source / tag / spec.slug
+        ctx.output(f"{tag}/index.json", out / "index.json")
+        ctx.counts[tag] = {k: info[k] for k in ("index_id", "n_chunks", "tokens", "encode_seconds",
+                                                 "chunks_per_second", "probe_fingerprint")}
+        t = info["tokens"]
+        print(f"{tag:15} {info['index_id']}  chunks={info['n_chunks']} dim={info['dim']} "
+              f"tokens median={t['median']} p95={t['p95']} max={t['max']} truncated={t['truncated']}  "
+              f"{info['encode_seconds']}s ({info['chunks_per_second']}/s)  probe={info['probe_fingerprint']}")
     return 0
 
 
@@ -242,26 +302,28 @@ def cmd_eval_retrieval(args, cfg, ctx) -> int:
     aliases, ent_path = load_aliases(args.entities)
     if any(s.startswith("auto") for s in scopes):
         ctx.input("entities", ent_path)
+    wanted = ["bm25", "dense", "hybrid"] if args.retriever == "all" else [args.retriever]
     out_dir = d / "eval" / "retrieval" / ctx.run_id
     summary = {}
     understanding_lines = []
-    header = f"{'index':15} {'scope':12} " + " ".join(f"hit@{k:<3}" for k in KS) + "  rec@5   MRR"
+    header = (f"{'retriever':9} {'index':15} {'scope':17} " + " ".join(f"hit@{k:<3}" for k in KS)
+              + "  rec@5   MRR")
     print(header)
     for tag in tags:
-        r = Retriever(d, args.source, tag)
-        qu = QueryUnderstanding(r.companies(), aliases)
-        for scope in scopes:
-            results, s = evaluate(r, golden, scope, qu)
-            s["index_id"] = r.index_id
-            summary[f"{tag}/{scope}"] = s
-            path = out_dir / f"{tag}-{scope}.jsonl"
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("".join(json.dumps(x.to_dict()) + "\n" for x in results))
-            ctx.output(f"{tag}-{scope}", path)
-            print(f"{tag:15} {scope:12} " + " ".join(f"{s[f'hit@{k}']:<7.3f}" for k in KS)
-                  + f"  {s['recall@5']:.3f}  {s['mrr']:.3f}")
-            if "understanding" in s:
-                understanding_lines.append((tag, scope, s["understanding"]))
+        for name, r in load_retrievers(d, args.source, tag, cfg, wanted).items():
+            qu = QueryUnderstanding(r.companies(), aliases)
+            for scope in scopes:
+                results, s = evaluate(r, golden, scope, qu)
+                s["index_id"] = r.index_id
+                summary[f"{name}/{tag}/{scope}"] = s
+                path = out_dir / f"{name}-{tag}-{scope}.jsonl"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("".join(json.dumps(x.to_dict()) + "\n" for x in results))
+                ctx.output(f"{name}-{tag}-{scope}", path)
+                print(f"{name:9} {tag:15} {scope:17} " + " ".join(f"{s[f'hit@{k}']:<7.3f}" for k in KS)
+                      + f"  {s['recall@5']:.3f}  {s['mrr']:.3f}")
+                if "understanding" in s:
+                    understanding_lines.append((tag, scope, s["understanding"]))
     printed = set()
     for tag, scope, u in understanding_lines:  # parser results don't depend on the index
         rule = "soft" if "soft" in scope else "latest"
@@ -272,8 +334,12 @@ def cmd_eval_retrieval(args, cfg, ctx) -> int:
         print(f"query understanding ({rule} period rule): company detected {u['company_detected']}/{n}, "
               f"correct {u['company_correct']}; period detected {u['period_detected']}/{n}, "
               f"correct {u['period_correct']}")
-    for tag, scope, u in understanding_lines:
-        print(f"  {tag:15} {scope:12} answer filtered out: {u['answer_filtered_out']}/{u['questions']}")
+    seen_filtered = set()
+    for tag, scope, u in understanding_lines:  # same filter for every retriever on a chunk set
+        if (tag, scope) in seen_filtered:
+            continue
+        seen_filtered.add((tag, scope))
+        print(f"  {tag:15} {scope:17} answer filtered out: {u['answer_filtered_out']}/{u['questions']}")
     spath = out_dir / "summary.json"
     spath.write_text(json.dumps(summary, indent=1))
     ctx.output("summary", spath)
@@ -285,8 +351,13 @@ def cmd_eval_retrieval(args, cfg, ctx) -> int:
 def cmd_eval_compare(args, cfg, ctx) -> int:
     base = _data_dir(cfg) / "eval" / "retrieval"
     run = args.run or sorted(p.name for p in base.iterdir() if p.is_dir())[-1]
-    pa = base / run / f"{args.index}-{args.a}.jsonl"
-    pb = base / run / f"{args.index}-{args.b}.jsonl"
+    def path(spec: str) -> Path:
+        retr, _, scope = spec.rpartition(":")
+        p = base / run / f"{retr or 'bm25'}-{args.index}-{scope}.jsonl"
+        legacy = base / run / f"{args.index}-{scope}.jsonl"  # runs before experiment 2
+        return p if p.exists() or not legacy.exists() else legacy
+
+    pa, pb = path(args.a), path(args.b)
     ctx.input("a", pa)
     ctx.input("b", pb)
     a, b = load_results(pa), load_results(pb)
@@ -335,6 +406,7 @@ AUDITED = {
     "search": cmd_search,
     "eval-retrieval": cmd_eval_retrieval,
     "eval-compare": cmd_eval_compare,
+    "embed": cmd_embed,
 }
 UNAUDITED = {"audit-verify": cmd_audit_verify, "audit-log": cmd_audit_log}
 
@@ -369,6 +441,7 @@ def build_parser() -> argparse.ArgumentParser:
     se.add_argument("query")
     se.add_argument("--source", default="financebench")
     se.add_argument("--index", default="page", help="chunk tag of the index")
+    se.add_argument("--retriever", choices=["bm25", "dense", "hybrid"], default="bm25")
     se.add_argument("--k", type=int, default=5)
     se.add_argument("--doc", action="append", help="restrict to doc_id (repeatable)")
     se.add_argument("--company", action="append")
@@ -378,14 +451,20 @@ def build_parser() -> argparse.ArgumentParser:
     se.add_argument("--auto", action="store_true", help="add company/year filters from the query text")
     se.add_argument("--strip", action="store_true", help="with --auto: drop the company name from the scored query")
     se.add_argument("--entities", default="config/entities.toml")
+    em = add("embed", "encode chunks + golden questions with the dense model (run on the GPU machine)")
+    em.add_argument("--source", default="financebench")
+    em.add_argument("--tag", help="one chunk tag (default: index.tags in config)")
+    em.add_argument("--device", help="cuda or cpu (default: cuda if available)")
+    em.add_argument("--batch", type=int, default=8, help="lower to 4 if the GPU runs out of memory")
     ev = add("eval-retrieval", "score retrieval against the golden set")
     ev.add_argument("--source", default="financebench")
     ev.add_argument("--index", help="one chunk tag (default: index.tags in config)")
     ev.add_argument("--scope", choices=[*ALL_SCOPES, "both", "all"], default="all")
     ev.add_argument("--entities", default="config/entities.toml")
+    ev.add_argument("--retriever", choices=["bm25", "dense", "hybrid", "all"], default="all")
     cp = add("eval-compare", "paired win/loss + sign test between two scopes of an eval run")
-    cp.add_argument("a", help="baseline scope, e.g. auto")
-    cp.add_argument("b", help="candidate scope, e.g. auto-soft")
+    cp.add_argument("a", help="baseline [retriever:]scope, e.g. auto-soft or bm25:auto-soft")
+    cp.add_argument("b", help="candidate [retriever:]scope, e.g. hybrid:auto-soft")
     cp.add_argument("--index", default="page")
     cp.add_argument("--run", help="eval run id (default: latest)")
     add("audit-verify", "verify the audit log hash chains")

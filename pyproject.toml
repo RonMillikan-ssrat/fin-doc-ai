@@ -16,6 +16,8 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+# GPU/CPU embedding (desktop for indexing; laptop only for ad-hoc dense search)
+embed = ["sentence-transformers>=3"]
 
 [project.scripts]
 findoc = "findoc.cli:main"

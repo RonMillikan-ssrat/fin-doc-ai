@@ -14,7 +14,8 @@ evaluation.
 | BM25 index (own implementation), retrieval API with metadata filters, query audit log, retrieval eval | done |
 | Experiment 1: query understanding (company / fiscal year -> filters) | done |
 | Experiment 1b: softer period rule (kept), strip filter terms (rejected), paired comparison with sign test | done |
-| Dense embeddings, hybrid + rerank | next |
+| Experiment 2 code: dense embeddings (bge-m3), dense + hybrid (RRF) retrieval, cross-machine workflow | ready to run |
+| Re-ranking | planned |
 | Inference gateway (vLLM on desktop GPU + hosted API) | planned |
 | Evaluation harness (retrieval recall@k, citations, numbers checked against XBRL) | planned |
 | CFPB complaints use case | planned |
@@ -144,6 +145,30 @@ Raw files land in `data/raw/edgar/{cik}/{accession}/`, and
 The SEC User-Agent (contains an email address) is stored only as a hash in
 run records. The hash chain shows tampering; it does not prevent it. In
 production the log would also go to write-once storage (e.g. S3 Object Lock).
+
+## Experiment 2: dense and hybrid retrieval (desktop GPU -> laptop)
+
+The desktop embeds; the laptop searches and evaluates without a GPU or model.
+
+```bash
+# desktop (once): clone, install with the embedding extra, rebuild chunks
+git clone https://github.com/RonMillikan-ssrat/fin-doc-ai && cd fin-doc-ai
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev,embed]"
+findoc ingest-financebench && findoc parse-financebench && findoc chunk
+sha256sum data/processed/chunks/financebench/*.jsonl   # must match the laptop
+findoc embed                                           # bge-m3, all chunk sets
+tar czf dense.tgz data/index/dense
+
+# laptop: unpack and evaluate
+tar xzf dense.tgz
+findoc eval-retrieval --scope auto-soft
+findoc eval-compare bm25:auto-soft hybrid:auto-soft
+```
+
+Each dense index records the model, library versions, GPU, token-length
+statistics (including how many chunks were truncated), and a probe
+fingerprint of the model's output, which is part of the index_id.
 
 ## Machines
 

@@ -111,6 +111,7 @@ class AnswerResult:
     judge: str | None = None
     judge_reason: str | None = None
     parse_mode: str = ""
+    truncated: bool = False
     input_tokens: int | None = None
     output_tokens: int | None = None
     latency_ms: float = 0.0
@@ -131,7 +132,7 @@ def score_answer(item: dict, ans: Answer, usage: tuple[int | None, int | None] =
         citations_all_valid=all(c.valid for c in ans.citations), n_citations=len(ans.citations),
         numeric=None if ans.insufficient else numeric_verdict(item["answer"], ans.answer),
         n_numbers=len(extract_numbers(ans.answer)),
-        parse_mode=ans.parse_mode, input_tokens=usage[0], output_tokens=usage[1],
+        parse_mode=ans.parse_mode, truncated=ans.truncated, input_tokens=usage[0], output_tokens=usage[1],
         latency_ms=ans.latency_ms, request_id=ans.request_id,
     )
 
@@ -159,6 +160,7 @@ def summarize_answers(results: list[AnswerResult]) -> dict:
         "numeric_match": sum(r.numeric == "match" for r in num),
         "numeric_match_rate": round(sum(r.numeric == "match" for r in num) / len(num), 4) if num else None,
         "parse_fallbacks": sum(r.parse_mode != "json" for r in results),
+        "truncated": sum(r.truncated for r in results),
         "median_numbers_per_answer": sorted(r.n_numbers for r in results)[n // 2],
         "numeric_match_with_over_10_numbers": sum(r.numeric == "match" and r.n_numbers > 10 for r in num),
         "input_tokens": sum(r.input_tokens or 0 for r in results),

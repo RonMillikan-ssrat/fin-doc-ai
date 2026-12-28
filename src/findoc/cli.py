@@ -475,7 +475,7 @@ def cmd_eval_answers(args, cfg, ctx) -> int:
         print(f"numeric match: {s['numeric_match']}/{s['numeric_scorable']} scorable "
               f"({s['numeric_match_rate']})")
         print(f"invalid citations: {s['invalid_citation_answers']}, uncited answers: {s['uncited_answers']}, "
-              f"JSON parse fallbacks: {s['parse_fallbacks']}")
+              f"JSON parse fallbacks: {s['parse_fallbacks']}, truncated at max_tokens: {s['truncated']}")
         if "judge_verdicts" in s:
             print(f"judge: {s['judge_verdicts']}")
         print(f"tokens in/out: {s['input_tokens']}/{s['output_tokens']}, median latency {s['median_latency_ms']} ms")

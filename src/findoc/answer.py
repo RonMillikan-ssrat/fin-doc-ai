@@ -29,7 +29,7 @@ from .query import QueryUnderstanding
 from .retrieve import Filter, Hit
 from .storage import utc_now
 
-PROMPT_VERSION = "answer-v1"
+PROMPT_VERSION = "answer-v2"  # v2: length limit + plain text (v1 answers ran past max_tokens)
 
 SYSTEM_PROMPT = """You answer questions about company financial filings using ONLY the numbered sources provided.
 
@@ -38,12 +38,14 @@ Rules:
 2. Cite every factual claim with its source number in square brackets, e.g. [S2]. Cite the specific source that contains the figure.
 3. Give numbers exactly as the sources state them, with units (e.g. "$1,577 million"). If you compute something (a ratio, a change), show the inputs with their citations and the result.
 4. If the sources do not contain enough information to answer, set "insufficient" to true and say briefly what is missing. Do not guess.
+5. Keep the answer under 150 words, in plain sentences. No markdown: no headings, bold text or bullet lists.
 
 Respond with a single JSON object and nothing else:
 {"answer": "<answer text with [S#] citations>", "citations": ["S1", ...], "insufficient": false}"""
 
 _CITE = re.compile(r"\[S(\d+)\]")
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.MULTILINE)
+_PARTIAL = re.compile(r'\s*\{\s*"answer"\s*:\s*"((?:[^"\\]|\\.)*)', re.S)
 
 
 def prompt_sha() -> str:
@@ -74,7 +76,7 @@ class Answer:
     answer: str
     insufficient: bool
     citations: list[Citation]
-    parse_mode: str                # "json" | "text-fallback"
+    parse_mode: str                # "json" | "json-truncated" | "text-fallback"
     sources: list[dict]            # what the model was shown: rank, chunk_id, doc, page, score
     filters: dict
     retriever_index_id: str
@@ -83,6 +85,7 @@ class Answer:
     prompt_sha: str = field(default_factory=prompt_sha)
     request_id: str = ""
     latency_ms: float = 0.0
+    truncated: bool = False        # the model hit max_tokens; the answer is incomplete
 
     @property
     def valid_citations(self) -> list[Citation]:
@@ -105,6 +108,14 @@ def parse_response(text: str) -> tuple[str, list[str], bool, str]:
             return ans, list(dict.fromkeys(labels)), bool(obj.get("insufficient", False)), "json"
         except (json.JSONDecodeError, AttributeError):
             pass
+    m = _PARTIAL.match(cleaned)
+    if m:  # JSON cut off by max_tokens: recover the answer text written so far
+        try:
+            ans = json.loads('"' + m.group(1).rstrip("\\") + '"')
+        except json.JSONDecodeError:
+            ans = m.group(1)
+        labels = list(dict.fromkeys(f"S{n}" for n in _CITE.findall(ans)))
+        return ans, labels, False, "json-truncated"
     labels = list(dict.fromkeys(f"S{n}" for n in _CITE.findall(text)))
     insufficient = bool(re.search(r"insufficient|not (?:enough|contain)|cannot (?:be )?(?:answer|determine)",
                                   text, re.I)) and not labels
@@ -142,6 +153,7 @@ def answer_question(
                   "page_index": h.page_index, "score": h.score} for h in hits],
         filters=f.to_dict(), retriever_index_id=retriever.index_id, llm=llm.describe(),
         latency_ms=round((time.monotonic() - t0) * 1000, 1),
+        truncated=resp.stop_reason in ("max_tokens", "length"),
     )
     return ans, resp
 
@@ -172,6 +184,7 @@ def audit_answer(data_dir: Path, ans: Answer, resp: LLMResponse, user: str, requ
         "citations": [asdict(c) for c in ans.citations],
         "insufficient": ans.insufficient,
         "parse_mode": ans.parse_mode,
+        "truncated": ans.truncated,
         "usage": {"input_tokens": resp.input_tokens, "output_tokens": resp.output_tokens},
         "latency_ms": ans.latency_ms,
         "stop_reason": resp.stop_reason,

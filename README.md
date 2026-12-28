@@ -230,6 +230,12 @@ Scoring (`src/findoc/eval/answers.py`):
 | Refusals | split by whether retrieval surfaced an evidence page (refusing when it did not is correct behaviour) |
 | LLM judge | optional; correct / partially_correct / incorrect vs the gold answer, prompt versioned, per-question reasons kept for human spot checks |
 
+First real trial (10 questions, BM25, prompt answer-v1, max_tokens 800):
+4 of 10 answers were long formatted explanations cut off at max_tokens,
+which also hid one "cannot be calculated" conclusion. Fixes: prompt
+answer-v2 (under 150 words, plain text), max_tokens 1500, and a `truncated`
+flag plus partial-answer recovery so truncation is counted, never silent.
+
 Local models: set `[llm] provider = "openai_compatible"` and point `base_url`
 at Ollama, llama.cpp server or vLLM on the GPU machine.
 

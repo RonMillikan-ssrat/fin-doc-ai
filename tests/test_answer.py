@@ -193,3 +193,46 @@ def test_compare_flag():
     b = [{"id": "q1", "ok": True}, {"id": "q2", "ok": True}]
     c = compare_flag(a, b, lambda r: r["ok"])
     assert (c.wins, c.losses, c.ties) == (1, 0, 1)
+
+
+# ---------------- truncation (first real trial: 4 of 10 cut off at max_tokens) ----------------
+
+TRUNCATED = ('{"answer": "Operating margin fell from 20.8% in 2021 to 19.1% in 2022 [S1][S3].\\n\\n'
+             '**Underlying:** Margin fell from 22.2% to 20.8% [S1]:\\n-')
+
+
+def test_parse_recovers_truncated_json_answer():
+    ans, labels, insufficient, mode = parse_response(TRUNCATED)
+    assert mode == "json-truncated"
+    assert ans.startswith("Operating margin fell from 20.8%") and "\n\n**Underlying" in ans
+    assert labels == ["S1", "S3"] and insufficient is False
+
+
+def test_parse_truncated_mid_escape():
+    ans, _, _, mode = parse_response('{"answer": "Revenue was $5 million [S2]\\')
+    assert mode == "json-truncated" and ans == "Revenue was $5 million [S2]"
+
+
+def test_truncated_flag_from_stop_reason(tmp_path):
+    _chunks(tmp_path)
+    build_index(tmp_path, "fb", "page")
+    r = Retriever(tmp_path, "fb", "page")
+
+    class Cut(FakeLLM):
+        def complete(self, system, user):
+            resp = super().complete(system, user)
+            resp.stop_reason = "max_tokens"
+            return resp
+
+    ans, resp = answer_question("dividend", r, Cut('{"answer": "Dividend was [S1'), k=2)
+    assert ans.truncated and ans.parse_mode == "json-truncated"
+    rec = audit_answer(tmp_path, ans, resp, "ron", "req-t")
+    assert rec["truncated"] is True
+    item = _golden("q", "B_2022_10K", [3], "dividend")
+    item["answer"] = "x"
+    assert summarize_answers([score_answer(item, ans)])["truncated"] == 1
+
+
+def test_prompt_v2_asks_for_short_plain_answers():
+    from findoc.answer import SYSTEM_PROMPT
+    assert PROMPT_VERSION == "answer-v2" and "under 150 words" in SYSTEM_PROMPT and "No markdown" in SYSTEM_PROMPT

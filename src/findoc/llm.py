@@ -60,7 +60,7 @@ class LLM(Protocol):
 class LLMSpec:
     provider: str = "anthropic"
     model: str = "claude-sonnet-5-6"
-    max_tokens: int = 800
+    max_tokens: int = 1500
     base_url: str = "http://localhost:11434/v1"   # Ollama's OpenAI-compatible endpoint
     api_key_env: str = "ANTHROPIC_API_KEY"
     timeout: float = 120.0

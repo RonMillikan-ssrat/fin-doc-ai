@@ -63,5 +63,22 @@ def compare(a: list[dict], b: list[dict], k: int) -> Comparison:
     return Comparison(k, len(won), len(lost), ties, sign_test_p(len(won), len(lost)), won, lost)
 
 
+def compare_flag(a: list[dict], b: list[dict], good) -> Comparison:
+    """Paired comparison on any per-question success test, e.g. answer correctness."""
+    bmap = {r["id"]: r for r in b}
+    if set(bmap) != {r["id"] for r in a}:
+        raise ValueError("result sets cover different questions")
+    won, lost, ties = [], [], 0
+    for ra in a:
+        ga, gb = good(ra), good(bmap[ra["id"]])
+        if gb and not ga:
+            won.append(ra["id"])
+        elif ga and not gb:
+            lost.append(ra["id"])
+        else:
+            ties += 1
+    return Comparison(0, len(won), len(lost), ties, sign_test_p(len(won), len(lost)), won, lost)
+
+
 def load_results(path: Path) -> list[dict]:
     return [json.loads(l) for l in path.read_text().splitlines() if l.strip()]

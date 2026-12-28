@@ -152,6 +152,16 @@ def understanding_metrics(retriever: Retriever, golden: list[dict], results: lis
     }
 
 
+STRIP_SCOPES = {s for s, (_, strip, _) in AUTO_SCOPES.items() if strip}
+
+
+def needs_new_query_vectors(retriever, scope: str) -> bool:
+    """Strip scopes score rewritten question text. Dense retrievers without a loaded
+    model only have vectors for the original questions (precomputed on the GPU box)."""
+    dense = getattr(retriever, "dense", retriever)  # hybrid wraps a dense retriever
+    return scope in STRIP_SCOPES and getattr(dense, "kind", "") == "dense" and dense.encoder is None
+
+
 def evaluate(
     retriever: Retriever, golden: list[dict], scope: str, qu: QueryUnderstanding | None = None
 ) -> tuple[list[QuestionResult], dict]:

@@ -15,7 +15,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "matplotlib>=3.8"]
 # GPU/CPU embedding (desktop for indexing; laptop only for ad-hoc dense search)
 embed = ["sentence-transformers>=3"]
 

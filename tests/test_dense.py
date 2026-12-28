@@ -167,3 +167,44 @@ def test_real_bge_m3_encoder_smoke():
     assert np.allclose(np.linalg.norm(v, axis=1), 1, atol=1e-3)
     assert v[0] @ v[1] > v[0] @ v[2]  # capex is closer to PP&E purchases than to dividends
     assert len(probe_fingerprint(enc)) == 16
+
+
+def test_dense_refuses_index_built_with_different_revision(setup):
+    d, _, _ = setup
+    with pytest.raises(StaleIndexError, match="revision"):
+        DenseRetriever(d, "fb", "page", ModelSpec(name="fake/encoder", max_seq_length=6, revision="abc123"))
+
+
+def test_strip_scopes_skipped_for_dense_without_model(setup):
+    from findoc.eval.retrieval import needs_new_query_vectors
+
+    d, _, _ = setup
+    dense = DenseRetriever(d, "fb", "page", SPEC)
+    hybrid = HybridRetriever(Retriever(d, "fb", "page"), dense)
+    assert needs_new_query_vectors(dense, "auto-strip-soft")
+    assert needs_new_query_vectors(hybrid, "auto-strip")
+    assert not needs_new_query_vectors(dense, "auto-soft")
+    assert not needs_new_query_vectors(Retriever(d, "fb", "page"), "auto-strip")
+    dense.encoder = FakeEncoder()
+    assert not needs_new_query_vectors(dense, "auto-strip-soft")
+
+
+def test_cli_eval_skips_stale_dense_index(tmp_path, capsys):
+    from findoc.cli import main
+
+    data = tmp_path / "data"
+    _chunks(data)
+    (data / "processed/chunks/financebench").mkdir(parents=True)
+    (data / "processed/chunks/fb/page.jsonl").rename(data / "processed/chunks/financebench/page.jsonl")
+    build_index(data, "financebench", "page")
+    build_dense_index(data, "financebench", "page", FakeEncoder(), SPEC)  # built with revision None
+    (data / "golden").mkdir()
+    (data / "golden/financebench.jsonl").write_text(
+        json.dumps(_golden("q1", "A_2018_10K", [0], "capital expenditure")) + "\n")
+    cfg = tmp_path / "ingest.toml"
+    cfg.write_text(f'[ingest]\ndata_dir = "{data}"\n[index]\ntags = ["page"]\n'
+                   f'[dense]\nname = "fake/encoder"\nmax_seq_length = 6\nrevision = "pinned"\n')
+    assert main(["eval-retrieval", "--config", str(cfg), "--scope", "doc",
+                 "--entities", str(tmp_path / "none.toml")]) == 0
+    out = capsys.readouterr().out
+    assert "skipping dense/hybrid for page" in out and "bm25      page" in out

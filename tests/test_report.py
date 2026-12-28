@@ -1,0 +1,54 @@
+import json
+
+import pytest
+
+pytest.importorskip("matplotlib")
+
+from findoc.report import EvalStore, build_report
+
+
+def _run(base, run_id, entries):
+    d = base / "eval" / "retrieval" / run_id
+    d.mkdir(parents=True)
+    summary = {}
+    for (retr, tag, scope), (hits, firsts) in entries.items():
+        summary[f"{retr}/{tag}/{scope}"] = {"questions": len(firsts)} | {f"hit@{k}": h for k, h in hits.items()}
+        (d / f"{retr}-{tag}-{scope}.jsonl").write_text(
+            "".join(json.dumps({"id": f"q{i}", "first_rank": f}) + "\n" for i, f in enumerate(firsts)))
+    (d / "summary.json").write_text(json.dumps(summary))
+
+
+HITS = {1: 0.1, 3: 0.2, 5: 0.3, 10: 0.4, 20: 0.5}
+
+
+def test_store_prefers_latest_run_and_reads_legacy_keys(tmp_path):
+    _run(tmp_path, "20261201T000000Z-a", {("bm25", "page", "corpus"): (HITS, [1, None])})
+    _run(tmp_path, "20261202T000000Z-b", {("bm25", "page", "corpus"): ({**HITS, 5: 0.9}, [1, 2])})
+    legacy = tmp_path / "eval/retrieval/20261130T000000Z-c"
+    legacy.mkdir()
+    (legacy / "summary.json").write_text(json.dumps({"page/auto": {**HITS, "questions": 2}}))
+    st = EvalStore.load(tmp_path)
+    s, run = st.get(("bm25", "page", "corpus"))
+    assert s["hit@5"] == 0.9 and run == "20261202T000000Z-b"
+    assert st.get(("bm25", "page", "auto"))[1] == "20261130T000000Z-c"
+
+
+def test_build_report_writes_charts_with_provenance(tmp_path):
+    entries = {(r, "page", sc): (HITS, [1, None, 3]) for r in ("bm25", "dense", "hybrid")
+               for sc in ("corpus", "auto-company", "auto", "auto-soft", "auto-strip-soft", "doc")}
+    _run(tmp_path, "20261216T000000Z-x", entries)
+    out = tmp_path / "report"
+    rep = build_report(tmp_path, out, "fin-doc-ai · test stamp")
+    for name in ("progression.svg", "win_loss.svg", "hit_at_k.svg", "chunk_tradeoff.svg", "pipeline.svg"):
+        assert (out / name).exists(), name
+        assert "test stamp" in (out / name).read_text()
+    assert rep["charts"]["progression.svg"]["source_runs"] == ["20261216T000000Z-x"]
+    assert json.loads((out / "report.json").read_text())["charts"]["win_loss.svg"]["sha256"]
+
+
+def test_report_is_byte_reproducible(tmp_path):
+    _run(tmp_path, "20261216T000000Z-x", {("bm25", "page", "corpus"): (HITS, [1]),
+                                          ("bm25", "page", "auto-soft"): (HITS, [1])})
+    a = build_report(tmp_path, tmp_path / "a", "s")
+    b = build_report(tmp_path, tmp_path / "b", "s")
+    assert a["charts"]["progression.svg"]["sha256"] == b["charts"]["progression.svg"]["sha256"]

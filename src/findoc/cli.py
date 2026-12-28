@@ -11,6 +11,9 @@
     findoc eval-retrieval [--scope all|both|corpus|auto|auto-company|doc]
     findoc eval-compare bm25:auto-soft hybrid:auto-soft [--index page] [--run RUN_ID]
     findoc embed [--tag page] [--device cuda] [--batch 16]      (GPU machine)
+    findoc ask "question" [--retriever dense] [--k 5]
+    findoc eval-answers [--limit N] [--judge]
+    findoc report [--out DIR]
     findoc audit-verify
     findoc audit-log [--last N]
 
@@ -37,11 +40,14 @@ from .financebench.ingest import ingest_financebench
 from .financebench.validate import validate_local
 from .http import HttpClient
 from .index.bm25 import BM25Params
+from .answer import answer_question, audit_answer
 from .dense import DenseRetriever, HybridRetriever, ModelSpec, build_dense_index
+from .eval.answers import JUDGE_PROMPT_VERSION, JUDGE_SYSTEM, parse_judge, score_answer, summarize_answers
+from .llm import LLMError, LLMSpec, make_llm
 from .query import QueryUnderstanding
-from .retrieve import Filter, Retriever, audited_search, build_index
+from .retrieve import Filter, Retriever, StaleIndexError, audited_search, build_index
 from .eval.compare import compare, load_results
-from .eval.retrieval import ALL_SCOPES, KS, evaluate, load_golden
+from .eval.retrieval import ALL_SCOPES, KS, evaluate, load_golden, needs_new_query_vectors
 from .parse.run import parse_financebench
 
 REPO_DIR = Path(__file__).resolve().parents[2]  # src/findoc/cli.py -> repo root
@@ -257,7 +263,11 @@ def load_retrievers(d: Path, source: str, tag: str, cfg: dict, wanted: list[str]
         if not dpath.exists():
             print(f"  (no dense index for {tag} with {spec.name}; run `findoc embed` on the GPU machine)")
             return out
-        dense = DenseRetriever(d, source, tag, spec, encoder=encoder)
+        try:
+            dense = DenseRetriever(d, source, tag, spec, encoder=encoder)
+        except StaleIndexError as exc:
+            print(f"  (skipping dense/hybrid for {tag}: {exc})")
+            return out
         if "dense" in wanted:
             out["dense"] = dense
         if "hybrid" in wanted:
@@ -313,6 +323,10 @@ def cmd_eval_retrieval(args, cfg, ctx) -> int:
         for name, r in load_retrievers(d, args.source, tag, cfg, wanted).items():
             qu = QueryUnderstanding(r.companies(), aliases)
             for scope in scopes:
+                if needs_new_query_vectors(r, scope):
+                    print(f"{name:9} {tag:15} {scope:17} skipped: rewritten queries need the model "
+                          f"(precomputed vectors cover the original questions only)")
+                    continue
                 results, s = evaluate(r, golden, scope, qu)
                 s["index_id"] = r.index_id
                 summary[f"{name}/{tag}/{scope}"] = s
@@ -369,9 +383,127 @@ def cmd_eval_compare(args, cfg, ctx) -> int:
     return 0
 
 
+def _answer_setup(args, cfg, need_encoder: bool):
+    d = _data_dir(cfg)
+    encoder = None
+    if need_encoder and args.retriever in ("dense", "hybrid"):
+        from .dense import SentenceTransformerEncoder
+        encoder = SentenceTransformerEncoder(model_spec(cfg), device="cpu")
+    loaded = load_retrievers(d, args.source, args.index, cfg, [args.retriever], encoder=encoder)
+    if args.retriever not in loaded:
+        raise SystemExit(f"{args.retriever} retriever for {args.index} is not available (see message above)")
+    r = loaded[args.retriever]
+    qu = QueryUnderstanding(r.companies(), load_aliases(args.entities)[0])
+    llm = make_llm(LLMSpec(**cfg.get("llm", {})))
+    return d, r, qu, llm
+
+
+def cmd_ask(args, cfg, ctx) -> int:
+    import getpass
+
+    d, r, qu, llm = _answer_setup(args, cfg, need_encoder=True)
+    ans, resp = answer_question(args.question, r, llm, k=args.k, qu=qu)
+    rec = audit_answer(d, ans, resp, getpass.getuser(), ctx.run_id)
+    ctx.counts.update(answer_audit_seq=rec["seq"], insufficient=ans.insufficient,
+                      citations=len(ans.citations), tokens=[resp.input_tokens, resp.output_tokens])
+    print(f"{llm.provider}:{resp.model}  retriever={r.index_id}  filters={ans.filters}")
+    print(f"\n{ans.answer}\n")
+    if ans.insufficient:
+        print("(model reports the sources are insufficient)")
+    for c in ans.citations:
+        where = f"{c.doc_id}, page {c.page_index + 1}" if c.valid else "INVALID: not a provided source"
+        print(f"  [{c.label}] {where}")
+    print(f"\nsources shown: " + ", ".join(f"S{s['rank']}={s['doc_id']} p{s['page_index'] + 1}" for s in ans.sources))
+    print(f"tokens in/out {resp.input_tokens}/{resp.output_tokens}, {ans.latency_ms:.0f} ms, "
+          f"answer audit seq {rec['seq']}")
+    return 0
+
+
+def cmd_eval_answers(args, cfg, ctx) -> int:
+    import getpass
+
+    d, r, qu, llm = _answer_setup(args, cfg, need_encoder=False)
+    judge = make_llm(LLMSpec(**(cfg.get("llm", {}) | cfg.get("judge", {})))) if args.judge else None
+    golden_path = d / "golden" / "financebench.jsonl"
+    ctx.input("golden", golden_path)
+    items = [g for g in load_golden(golden_path) if g.get("usable", True)]
+    if args.limit:
+        items = items[: args.limit]
+    out_dir = d / "eval" / "answers" / ctx.run_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+    results, failures, user = [], [], getpass.getuser()
+    print(f"answering {len(items)} questions with {llm.provider}:{llm.model} over {r.index_id}"
+          + (f", judge {judge.model}" if judge else ""))
+    for i, item in enumerate(items, 1):
+        try:
+            ans, resp = answer_question(item["question"], r, llm, k=args.k, qu=qu)
+            audit_answer(d, ans, resp, user, f"{ctx.run_id}:{item['id']}")
+            res = score_answer(item, ans, (resp.input_tokens, resp.output_tokens))
+            if judge:
+                jr = judge.complete(JUDGE_SYSTEM, f"Question: {item['question']}\n\n"
+                                    f"Reference answer: {item['answer']}\n\nCandidate answer: {ans.answer}")
+                res.judge, res.judge_reason = parse_judge(jr.text)
+            results.append(res)
+        except LLMError as exc:
+            failures.append((item["id"], str(exc)))
+            print(f"  {item['id']}: FAILED {exc}")
+            if len(failures) >= 5 and not results:
+                print("  stopping: the first 5 calls all failed")
+                break
+        if i % 10 == 0:
+            print(f"  {i}/{len(items)}")
+    path = out_dir / "answers.jsonl"
+    path.write_text("".join(json.dumps(x.to_dict()) + "\n" for x in results))
+    s = summarize_answers(results) | {
+        "retriever": args.retriever, "index": args.index, "index_id": r.index_id, "k": args.k,
+        "llm": llm.describe(), "judge": (judge.describe() | {"prompt_version": JUDGE_PROMPT_VERSION})
+        if judge else None, "failures": failures,
+    }
+    if judge and "judge" in summarize_answers(results):
+        s["judge_verdicts"] = summarize_answers(results)["judge"]
+    (out_dir / "summary.json").write_text(json.dumps(s, indent=1))
+    ctx.output("answers", path)
+    ctx.output("summary", out_dir / "summary.json")
+    ctx.counts["summary"] = s
+    n = s.get("questions", 0)
+    if n:
+        print(f"\nanswered {s['answered']}/{n}, insufficient {s['insufficient']} "
+              f"(when evidence retrieved: {s['insufficient_when_evidence_retrieved']}/{s['retrieved_evidence']}, "
+              f"when missing: {s['insufficient_when_evidence_missing']}/{n - s['retrieved_evidence']})")
+        print(f"cited an evidence page: {s['cited_evidence']}/{n} "
+              f"(rate when evidence retrieved: {s['cited_evidence_rate_when_retrieved']})")
+        print(f"numeric match: {s['numeric_match']}/{s['numeric_scorable']} scorable "
+              f"({s['numeric_match_rate']})")
+        print(f"invalid citations: {s['invalid_citation_answers']}, uncited answers: {s['uncited_answers']}, "
+              f"JSON parse fallbacks: {s['parse_fallbacks']}")
+        if "judge_verdicts" in s:
+            print(f"judge: {s['judge_verdicts']}")
+        print(f"tokens in/out: {s['input_tokens']}/{s['output_tokens']}, median latency {s['median_latency_ms']} ms")
+    print(f"per-question results: {out_dir}")
+    return 1 if failures else 0
+
+
+def cmd_report(args, cfg, ctx) -> int:
+    from .audit import _git_info
+    from .report import build_report
+
+    d = _data_dir(cfg)
+    code = _git_info(REPO_DIR)
+    commit = (code.get("commit") or "no-git")[:8] + ("+dirty" if code.get("dirty") else "")
+    stamp = f"fin-doc-ai · report {ctx.run_id} · commit {commit}"
+    out = Path(args.out) if args.out else d / "report" / ctx.run_id
+    rep = build_report(d, out, stamp)
+    for name, info in rep["charts"].items():
+        ctx.output(name, out / name)
+        print(f"  {name:20} from {', '.join(info['source_runs']) or '(diagram)'}")
+    ctx.counts["charts"] = {k: v["source_runs"] for k, v in rep["charts"].items()}
+    print(f"charts written to {out}")
+    return 0
+
+
 def cmd_audit_verify(args, cfg) -> int:
     rc = 0
-    for name in ("runs.jsonl", "queries.jsonl"):
+    for name in ("runs.jsonl", "queries.jsonl", "answers.jsonl"):
         path = _data_dir(cfg) / "audit" / name
         res = verify_chain(path)
         if res.ok:
@@ -407,6 +539,9 @@ AUDITED = {
     "eval-retrieval": cmd_eval_retrieval,
     "eval-compare": cmd_eval_compare,
     "embed": cmd_embed,
+    "ask": cmd_ask,
+    "eval-answers": cmd_eval_answers,
+    "report": cmd_report,
 }
 UNAUDITED = {"audit-verify": cmd_audit_verify, "audit-log": cmd_audit_log}
 
@@ -467,6 +602,21 @@ def build_parser() -> argparse.ArgumentParser:
     cp.add_argument("b", help="candidate [retriever:]scope, e.g. hybrid:auto-soft")
     cp.add_argument("--index", default="page")
     cp.add_argument("--run", help="eval run id (default: latest)")
+    for name, help_ in (("ask", "answer one question with citations (logged to answers audit)"),
+                        ("eval-answers", "answer the golden questions and score them")):
+        sp = add(name, help_)
+        if name == "ask":
+            sp.add_argument("question")
+        sp.add_argument("--source", default="financebench")
+        sp.add_argument("--index", default="page")
+        sp.add_argument("--retriever", choices=["bm25", "dense", "hybrid"], default="dense")
+        sp.add_argument("--k", type=int, default=5, help="sources shown to the model")
+        sp.add_argument("--entities", default="config/entities.toml")
+        if name == "eval-answers":
+            sp.add_argument("--limit", type=int, default=0, help="only the first N questions (trial runs)")
+            sp.add_argument("--judge", action="store_true", help="also grade with an LLM judge ([judge] config)")
+    add("report", "website charts (SVG) from the latest eval runs").add_argument(
+        "--out", help="output folder (default data/report/<run_id>)")
     add("audit-verify", "verify the audit log hash chains")
     add("audit-log", "show recent audited runs").add_argument("--last", type=int, default=20)
     return p

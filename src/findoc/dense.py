@@ -41,7 +41,7 @@ from typing import Protocol
 import numpy as np
 
 from .audit import canonical, file_sha256
-from .retrieve import ChunkSet, Filter, Hit, Retriever, _read_chunks, load_verified_chunks
+from .retrieve import ChunkSet, Filter, Hit, Retriever, StaleIndexError, _read_chunks, load_verified_chunks
 from .storage import atomic_write, utc_now
 
 PROBE_TEXT = "Total revenue for fiscal year 2022 was $1,234 million, up 5% from the prior year."
@@ -188,6 +188,14 @@ class DenseRetriever(ChunkSet):
                  encoder: Encoder | None = None):
         self.dir = dense_dir(data_dir, source, tag, spec)
         self.info = json.loads((self.dir / "index.json").read_text())
+        built = {k: self.info.get(k) for k in ("revision", "max_seq_length", "query_prefix")}
+        wanted = {"revision": spec.revision, "max_seq_length": spec.max_seq_length,
+                  "query_prefix": spec.query_prefix}
+        if built != wanted:
+            diff = {k: (built[k], wanted[k]) for k in built if built[k] != wanted[k]}
+            raise StaleIndexError(
+                f"dense index {self.info['index_id']} was built with settings that differ from "
+                f"config [dense] (built, config): {diff}; re-run `findoc embed`")
         super().__init__(load_verified_chunks(data_dir, self.info))
         emb = self.dir / "embeddings.npy"
         if file_sha256(emb) != self.info["files"]["embeddings.npy"]:
@@ -206,6 +214,10 @@ class DenseRetriever(ChunkSet):
     @property
     def index_id(self) -> str:
         return self.info["index_id"]
+
+    def can_encode(self, query: str) -> bool:
+        """True if this query has a precomputed vector or an encoder is loaded."""
+        return self.encoder is not None or hashlib.sha256(query.encode()).hexdigest() in self._qcache
 
     def query_vector(self, query: str) -> np.ndarray:
         key = hashlib.sha256(query.encode()).hexdigest()

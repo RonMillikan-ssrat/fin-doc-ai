@@ -1,24 +1,31 @@
 # fin-doc-ai
 
+[![tests](https://github.com/RonMillikan-ssrat/fin-doc-ai/actions/workflows/tests.yml/badge.svg)](https://github.com/RonMillikan-ssrat/fin-doc-ai/actions/workflows/tests.yml)
+
 An enterprise-style document AI platform built on public financial data:
 unstructured data processing, document indexing, retrieval, LLM inference and
-evaluation.
+evaluation, with record keeping and audit trails throughout.
+
+**Headline result (retrieval, 150 FinanceBench questions):** the share of
+questions with an evidence page in the top 5 went from 0.127 (BM25, no
+filters) to 0.487 (bge-m3 dense retrieval + company/fiscal-year filters), each
+change measured on its own and checked question by question with a sign test.
 
 | Layer | Status |
 |---|---|
 | EDGAR ingestion (incremental, immutable raw storage, sha256 manifest) | done |
 | FinanceBench golden set + source PDFs (pinned commit, page-index validation) | done |
-| 8-K exhibits (EX-99 press releases) | planned |
 | PDF parsing (per page, parallel, incremental) + chunking (page / line-packed windows) | done |
 | Audit trail: hash-chained run records, lineage sidecars, run IDs in every manifest | done |
 | BM25 index (own implementation), retrieval API with metadata filters, query audit log, retrieval eval | done |
 | Experiment 1: query understanding (company / fiscal year -> filters) | done |
 | Experiment 1b: softer period rule (kept), strip filter terms (rejected), paired comparison with sign test | done |
-| Experiment 2 code: dense embeddings (bge-m3), dense + hybrid (RRF) retrieval, cross-machine workflow | ready to run |
-| Re-ranking | planned |
-| Inference gateway (vLLM on desktop GPU + hosted API) | planned |
-| Evaluation harness (retrieval recall@k, citations, numbers checked against XBRL) | planned |
-| CFPB complaints use case | planned |
+| Experiment 2: dense embeddings (bge-m3), dense + hybrid (RRF) retrieval, cross-machine workflow | done |
+| Answer generation with citations (hosted API or local OpenAI-compatible server), answer audit log | done |
+| Answer evaluation (numeric match, citation checks, optional LLM judge) | done |
+| Report charts (SVG) generated from audited eval runs | done |
+| CI (GitHub Actions, offline tests) | done |
+| Extras: re-ranking, weighted hybrid, EDGAR HTML + XBRL checks, CFPB use case, 8-K exhibits | planned |
 
 ## Setup
 
@@ -166,6 +173,24 @@ findoc eval-retrieval --scope auto-soft
 findoc eval-compare bm25:auto-soft hybrid:auto-soft
 ```
 
+Results (page chunks, company filter + soft year rule; first run with the
+model revision unpinned, probe fingerprint 4c69bc16b611b452):
+
+| Retriever | hit@1 | hit@5 | hit@10 | hit@20 | MRR |
+|---|---|---|---|---|---|
+| BM25 | 0.120 | 0.273 | 0.440 | 0.573 | 0.204 |
+| dense (bge-m3) | 0.227 | 0.487 | 0.667 | 0.780 | 0.355 |
+| hybrid (RRF, equal weight) | 0.220 | 0.440 | 0.607 | 0.747 | 0.332 |
+
+- dense vs BM25: 41 wins / 9 losses at hit@5 (sign test p < 0.001)
+- hybrid vs dense: losses outnumber wins at every k (e.g. 8-17 at hit@10), not
+  significant (p 0.06-1.0); equal-weight fusion with a much weaker BM25 does not help
+- for dense, the company filter adds little (hit@5 0.387 -> 0.400); the fiscal-year
+  filter adds most (-> 0.473): the model cannot tell near-identical pages from
+  different years apart, metadata can
+- page chunks: median 778 tokens, p95 1,320, 13 of 11,935 truncated at 2,048;
+  a 512-token model would have truncated most pages. RTX 2080: 41.5 chunks/s.
+
 Each dense index records the model, library versions, GPU, token-length
 statistics (including how many chunks were truncated), and a probe
 fingerprint of the model's output, which is part of the index_id.
@@ -177,3 +202,56 @@ fingerprint of the model's output, which is part of the index_id.
 
 Code moves between machines through git; `data/` does not (re-run ingestion,
 or copy it with rsync).
+
+## Answering questions (steps 2 and 3)
+
+```bash
+export ANTHROPIC_API_KEY=...            # never put the key in config files
+findoc ask "What is the FY2018 capital expenditure amount for 3M?"
+findoc eval-answers --limit 10          # trial run first
+findoc eval-answers --judge             # all 150, plus an LLM judge
+```
+
+Each answer cites its sources as [S1]..[Sk]; citations are resolved to
+document and page, and citations to sources the model was not shown are
+flagged. If the sources lack the answer the model is told to say so rather
+than guess. Every answer (question, sources shown, prompt version and hash,
+model, raw output, citations, tokens, latency) is appended to the
+hash-chained `data/audit/answers.jsonl`. The hosted API (version 2026-10-21)
+does not accept a temperature setting, so a re-run can word an answer
+differently; the audit record is the system of record.
+
+Scoring (`src/findoc/eval/answers.py`):
+
+| Check | How |
+|---|---|
+| Numeric match | gold figures (1-2 per answer, years ignored) found in the answer within 1%, allowing millions/billions differences; read with `n_numbers`, since a pasted table can match by accident |
+| Cited evidence | a valid citation points to a golden evidence page |
+| Refusals | split by whether retrieval surfaced an evidence page (refusing when it did not is correct behaviour) |
+| LLM judge | optional; correct / partially_correct / incorrect vs the gold answer, prompt versioned, per-question reasons kept for human spot checks |
+
+Local models: set `[llm] provider = "openai_compatible"` and point `base_url`
+at Ollama, llama.cpp server or vLLM on the GPU machine.
+
+## Website charts
+
+```bash
+findoc report            # -> data/report/<run_id>/*.svg + report.json
+```
+
+Every value is read from eval run files (latest run per retriever / chunk
+set / scope); each chart's footer names its source eval runs and the git
+commit, and report.json lists each chart's sources and sha256. Output is
+byte-reproducible for the same inputs.
+
+## Data and licenses
+
+| Item | License / terms | How it is used |
+|---|---|---|
+| This code | MIT (see LICENSE) | |
+| FinanceBench open-source sample (Patronus AI) | CC-BY-NC-4.0 | Downloaded at run time from a pinned commit; not redistributed in this repo |
+| SEC EDGAR filings | Public; SEC fair-access rules (User-Agent with contact, <=10 requests/s) | Downloaded at run time |
+| BAAI/bge-m3 embedding model | MIT | Downloaded at run time, revision pinned in `config/ingest.toml` |
+
+Results are retrieval metrics on a 150-question public sample; they are not a
+claim about answer accuracy or about any production system.

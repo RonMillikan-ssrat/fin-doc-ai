@@ -572,7 +572,9 @@ def cmd_judge_agreement(args, cfg, ctx) -> int:
 
     p = Path(args.csv)
     ctx.input("labels", p)
-    rows = [r for r in csv.DictReader(p.open()) if r.get("human_verdict", "").strip()]
+    # utf-8-sig: Excel's "CSV UTF-8" adds a byte-order mark that would otherwise corrupt the first header
+    with p.open(encoding="utf-8-sig", newline="") as fh:
+        rows = [r for r in csv.DictReader(fh) if (r.get("human_verdict") or "").strip()]
     bad = [r["id"] for r in rows if r["human_verdict"].strip() not in VERDICTS]
     if bad:
         print(f"unrecognized human_verdict for {bad}; use one of {VERDICTS}")
@@ -585,7 +587,7 @@ def cmd_judge_agreement(args, cfg, ctx) -> int:
     print(f"labeled {len(rows)}: judge agrees with you on {agree} ({agree / len(rows):.0%}), Cohen's kappa {k}")
     for r in rows:
         if r["human_verdict"].strip() != r["judge"].strip():
-            print(f"  {r['id']}: you={r['human_verdict'].strip()} judge={r['judge']}  {r['human_notes'][:80]}")
+            print(f"  {r['id']}: you={r['human_verdict'].strip()} judge={r['judge']}  {(r.get('human_notes') or '')[:80]}")
     return 0
 
 

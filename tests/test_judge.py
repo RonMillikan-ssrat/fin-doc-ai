@@ -116,3 +116,14 @@ def test_eval_answers_cli_with_judge_then_spot_check(tmp_path, monkeypatch, caps
     assert cli.main(["eval-compare-answers", "--config", str(cfg), runs[0], runs[1]]) == 0
     assert "answered  wins   0  losses   0  ties   4" in capsys.readouterr().out
     assert cli.main(["audit-verify", "--config", str(cfg)]) == 0
+
+
+def test_judge_agreement_reads_excel_utf8_bom_csv(tmp_path, capsys):
+    import findoc.cli as cli
+
+    data, cfg = _project(tmp_path)
+    f = tmp_path / "labels.csv"
+    f.write_text("id,judge,human_verdict,human_notes\r\nq1,correct,correct,\r\nq2,incorrect,correct,ok\r\n",
+                 encoding="utf-8-sig")
+    assert cli.main(["judge-agreement", "--config", str(cfg), str(f)]) == 0
+    assert "labeled 2: judge agrees with you on 1 (50%)" in capsys.readouterr().out

@@ -87,7 +87,11 @@ def judge_prompt(question: str, gold: str, answer: str) -> str:
     return f"Question: {question}\n\nReference answer: {gold}\n\nCandidate answer: {answer}"
 
 
+_VERDICT = re.compile(r'"verdict"\s*:\s*"(correct|partially_correct|incorrect)"', re.I)
+
+
 def parse_judge(text: str) -> tuple[str, str]:
+    """Verdict from the judge's JSON; if the JSON was cut off after the verdict, recover it."""
     s, e = text.find("{"), text.rfind("}")
     try:
         obj = json.loads(text[s:e + 1])
@@ -96,6 +100,9 @@ def parse_judge(text: str) -> tuple[str, str]:
             return v, str(obj.get("reason", ""))
     except (ValueError, AttributeError):
         pass
+    m = _VERDICT.search(text or "")
+    if m:
+        return m.group(1).lower(), "(reason truncated) " + text[m.end():][:200]
     return "unparsed", text[:200]
 
 
@@ -115,6 +122,8 @@ class AnswerResult:
     judge: str | None = None
     judge_reason: str | None = None
     judge_raw: str | None = None          # verbatim judge output, for audit and human review
+    judge_stop_reason: str | None = None  # "max_tokens" explains truncated or empty verdicts
+    judge_content_types: list | None = None
     judge_input_tokens: int | None = None
     judge_output_tokens: int | None = None
     parse_mode: str = ""
@@ -190,6 +199,8 @@ def summarize_answers(results: list[AnswerResult]) -> dict:
                 round(sum(r.judge == "correct" for r in ev) / len(ev), 4) if ev else None,
             "refusals_judged_correct": sum(r.judge == "correct" and r.insufficient for r in judged),
         }
+        out["judge_unparsed"] = c.get("unparsed", 0)
+        out["judge_hit_max_tokens"] = sum(r.judge_stop_reason == "max_tokens" for r in judged)
         out["judge_input_tokens"] = sum(r.judge_input_tokens or 0 for r in judged)
         out["judge_output_tokens"] = sum(r.judge_output_tokens or 0 for r in judged)
     return out

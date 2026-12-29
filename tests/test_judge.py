@@ -176,3 +176,30 @@ def test_rejudge_regrades_stored_answers_without_reanswering(tmp_path, monkeypat
     assert row["previous_judge"] == "correct" and row["judge"] == "incorrect"
     # the two runs can be compared directly
     assert cli.main(["eval-compare-answers", "--config", str(cfg), src_run, new_run.name]) == 0
+
+
+def test_parse_judge_recovers_verdict_from_truncated_json():
+    from findoc.eval.answers import parse_judge
+
+    v, reason = parse_judge('{"verdict": "partially_correct", "reason": "The candidate correctly concludes that cash fell')
+    assert v == "partially_correct" and reason.startswith("(reason truncated)")
+    assert parse_judge("")[0] == "unparsed"                      # empty text (budget used before any text)
+
+
+def test_anthropic_records_content_types(monkeypatch):
+    from findoc.llm import AnthropicLLM, LLMSpec
+    from tests.test_answer import FakeResp, FakeSession
+
+    monkeypatch.setenv("K", "x")
+    sess = FakeSession([FakeResp(200, {"model": "m", "stop_reason": "max_tokens",
+                                      "content": [{"type": "thinking", "thinking": "..."}],
+                                      "usage": {"input_tokens": 5, "output_tokens": 300}})])
+    r = AnthropicLLM(LLMSpec(api_key_env="K"), session=sess).complete("s", "u")
+    assert r.text == "" and r.content_types == ["thinking"] and r.stop_reason == "max_tokens"
+
+
+def test_summary_counts_judge_failures():
+    rows = [res(1), res(2, judge="unparsed")]
+    rows[1].judge_stop_reason = "max_tokens"
+    s = summarize_answers(rows)
+    assert s["judge_unparsed"] == 1 and s["judge_hit_max_tokens"] == 1

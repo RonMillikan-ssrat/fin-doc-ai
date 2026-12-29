@@ -43,6 +43,7 @@ class LLMResponse:
     stop_reason: str | None = None
     request_id: str | None = None
     params: dict = field(default_factory=dict)
+    content_types: list = field(default_factory=list)  # e.g. ["thinking", "text"]: explains empty text
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -111,6 +112,7 @@ class AnthropicLLM:
             latency_ms=round((time.monotonic() - t0) * 1000, 1), stop_reason=data.get("stop_reason"),
             request_id=r.headers.get("request-id") or data.get("id"),
             params={"max_tokens": self.spec.max_tokens, "api_version": ANTHROPIC_VERSION},
+            content_types=[b.get("type", "?") for b in data.get("content", [])],
         )
 
     def describe(self) -> dict:

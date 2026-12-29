@@ -449,6 +449,7 @@ def cmd_eval_answers(args, cfg, ctx) -> int:
                 res.judge, res.judge_reason = parse_judge(jr.text)
                 res.judge_raw = jr.text
                 res.judge_input_tokens, res.judge_output_tokens = jr.input_tokens, jr.output_tokens
+                res.judge_stop_reason, res.judge_content_types = jr.stop_reason, jr.content_types
             results.append(res)
         except LLMError as exc:
             failures.append((item["id"], str(exc)))
@@ -633,6 +634,7 @@ def cmd_rejudge(args, cfg, ctx) -> int:
             jr = judge.complete(JUDGE_SYSTEM, judge_prompt(golden[res.id]["question"], res.gold, res.answer))
             res.judge, res.judge_reason = parse_judge(jr.text)
             res.judge_raw, res.judge_input_tokens, res.judge_output_tokens = jr.text, jr.input_tokens, jr.output_tokens
+            res.judge_stop_reason, res.judge_content_types = jr.stop_reason, jr.content_types
             results.append(res)
         except LLMError as exc:
             failures.append((res.id, str(exc)))
@@ -651,7 +653,11 @@ def cmd_rejudge(args, cfg, ctx) -> int:
         "retriever": src_summary.get("retriever"), "index": src_summary.get("index"),
         "index_id": src_summary.get("index_id"), "k": src_summary.get("k"), "llm": src_summary.get("llm"),
         "judge_model": judge.describe() | {"prompt_version": JUDGE_PROMPT_VERSION},
-        "previous_judge_model": src_summary.get("judge_model"), "failures": failures,
+        # runs before the summary-key fix stored the judge model under "judge"
+        "previous_judge_model": src_summary.get("judge_model") or (
+            src_summary.get("judge") if isinstance(src_summary.get("judge"), dict)
+            and "model" in src_summary.get("judge", {}) else None),
+        "failures": failures,
     }
     paired = [r for r in out_rows if r["previous_judge"]]
     if paired:
@@ -679,7 +685,8 @@ def cmd_rejudge(args, cfg, ctx) -> int:
               f"{v['same_verdict']}/{v['compared']}, kappa {v['kappa']}; now 'correct' but not before: "
               f"{v['now_correct_was_not']}, before but not now: {v['was_correct_now_not']} "
               f"(sign-test p={v['sign_test_p']:.3f})")
-    print(f"judge tokens in/out: {s.get('judge_input_tokens')}/{s.get('judge_output_tokens')}")
+    print(f"judge tokens in/out: {s.get('judge_input_tokens')}/{s.get('judge_output_tokens')}; "
+          f"unparsed {s.get('judge_unparsed', 0)}, hit max_tokens {s.get('judge_hit_max_tokens', 0)}")
     print(f"results: {out_dir}")
     return 1 if failures else 0
 

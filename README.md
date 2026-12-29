@@ -247,9 +247,22 @@ both claude-sonnet-5-6, run 20261228T234847Z-eb0ad479):
 | Declined (49 of them with no evidence retrieved) | 56 | | | |
 
 The model cited an evidence page in 72 of the 73 questions where retrieval
-supplied one; numeric match 58/67. Caveats: the judge was the same model as
-the answerer in this run (the config now uses a different judge model), and
-its verdicts are being checked by hand with `judge-sample` / `judge-agreement`.
+supplied one; numeric match 58/67.
+
+Is the judge trustworthy? Three checks on the same answers:
+
+| Check | Result |
+|---|---|
+| Human labels vs Sonnet judge (stratified sample of 15) | 15/15 agree, Cohen's kappa 1.0 |
+| Human labels vs Opus judge (same 15) | 15/15 agree, kappa 1.0 |
+| Opus vs Sonnet judge, all 150 (`rejudge`) | 144/150 same verdict, kappa 0.93; Opus moved 1 answer out of "correct" and 0 into it, so no sign the answerer graded itself generously |
+
+Opus scores: 86% correct and 3% incorrect when answered; 95% correct when
+answered with the evidence page retrieved. Of the 6 judge disagreements, 4
+were Opus verdicts cut off by a 300-token limit (3 with no text at all); the
+limit is now 1024, truncated verdicts are recovered, and the judge's stop
+reason and response content types are recorded. The human sample is small
+(15), so these checks support the judge rather than prove it.
 
 Judge checks:
 

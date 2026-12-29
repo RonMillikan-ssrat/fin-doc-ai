@@ -133,7 +133,7 @@ def chart_progression(st: EvalStore, path: Path, stamp: str) -> list[str] | None
     if ref:
         y = ref[0]["hit@5"]
         ax.axhline(y, color=TEXT2, linestyle=(0, (4, 3)), linewidth=1.2)
-        ax.text(len(rows) - 0.5, y + 0.012, f"{REFERENCE[0]}: {y:.3f}", ha="right", fontsize=8, color=TEXT2)
+        ax.text(-0.42, y + 0.012, f"{REFERENCE[0]}: {y:.3f}", ha="left", fontsize=8, color=TEXT2)
     ax.set_xticks(list(xs), [lab for lab, _ in rows], fontsize=8.5)
     ax.set_ylim(0, max(vals + [ref[0]["hit@5"] if ref else 0]) * 1.2)
     ax.set_ylabel("Evidence page in top 5 (hit@5)")
@@ -160,7 +160,7 @@ def chart_win_loss(st: EvalStore, path: Path, stamp: str, k: int = 5) -> list[st
     plt = _plt()
     fig, ax = plt.subplots(figsize=(8, 0.7 * len(rows) + 1.4))
     ys = list(range(len(rows)))[::-1]
-    lim = max(max(c.wins, c.losses) for _, c in rows) * 1.35 + 1
+    lim = max(max(c.wins, c.losses) for _, c in rows) * 1.9 + 1   # leaves a column for p-values
     for y, (label, c) in zip(ys, rows):
         ax.barh(y, c.wins, height=0.5, color=WIN, edgecolor=SURFACE, linewidth=2)
         ax.barh(y, -c.losses, height=0.5, color=LOSS, edgecolor=SURFACE, linewidth=2)
@@ -190,11 +190,18 @@ def chart_hit_at_k(st: EvalStore, path: Path, stamp: str, tag="page", scope="aut
         return None
     plt = _plt()
     fig, ax = plt.subplots(figsize=(8, 4.2))
+    ends = []
     for r, (s, _) in lines:
         ys = [s[f"hit@{k}"] for k in KS]
         ax.plot(KS, ys, color=SERIES[r], linewidth=2, marker="o", markersize=5,
                 markeredgecolor=SURFACE, markeredgewidth=1.5, label=LABEL[r])
-        ax.text(KS[-1] + 0.6, ys[-1], f"{LABEL[r]} {ys[-1]:.2f}", va="center", fontsize=8.5, color=TEXT)
+        ends.append([ys[-1], ys[-1], r])
+    ends.sort(key=lambda e: e[0])
+    min_gap = 0.05                       # in axis units (0-1): about one label height
+    for i in range(1, len(ends)):        # push labels up until they no longer overlap
+        ends[i][1] = max(ends[i][1], ends[i - 1][1] + min_gap)
+    for value, y, r in ends:
+        ax.text(KS[-1] + 0.6, y, f"{LABEL[r]} {value:.2f}", va="center", fontsize=8.5, color=TEXT)
     ax.set_xticks(KS, [str(k) for k in KS])
     ax.set_xlim(0.5, KS[-1] + 6)
     ax.set_ylim(0, 1)
@@ -228,8 +235,8 @@ def chart_chunk_tradeoff(st: EvalStore, coverage: dict | None, path: Path, stamp
     ax.bar([x + w / 2 for x in xs], [v or 0 for v in dv], width=w, color=SERIES["dense"], edgecolor=SURFACE,
            linewidth=2, label="Dense retrieval hit@5")
     for x, v in zip(xs, dv):
-        ax.text(x + w / 2, (v or 0) + 0.012, f"{v:.2f}" if v is not None else "n/a", ha="center",
-                fontsize=8.5, color=TEXT)
+        ax.text(x + w / 2, (v or 0) + 0.012, f"{v:.2f}" if v is not None else "not\nembedded", ha="center",
+                fontsize=8.5 if v is not None else 7.5, color=TEXT if v is not None else TEXT2)
     runs |= {v[1] for _, v in dense if v}
     ax.set_xticks(xs, ["Whole page", "300-word windows", "150-word windows"])
     ax.set_ylim(0, 1.05)
@@ -244,10 +251,10 @@ def chart_chunk_tradeoff(st: EvalStore, coverage: dict | None, path: Path, stamp
 
 
 # Answer outcomes are states, so they use the status palette, always with text labels
-OUTCOMES = [("correct", "Answered, judged correct", "#0aac23", SURFACE),
-            ("partially_correct", "Answered, partially correct", "#fbb315", TEXT),
-            ("incorrect", "Answered, judged incorrect", "#dc3c3d", SURFACE),
-            ("refused", "Declined: sources insufficient", "#bdbdbd", TEXT)]
+OUTCOMES = [("correct", "Answered: correct", "#0aac23", SURFACE),
+            ("partially_correct", "Answered: partial", "#fbb315", TEXT),
+            ("incorrect", "Answered: incorrect", "#dc3c3d", SURFACE),
+            ("refused", "Declined (sources insufficient)", "#bdbdbd", TEXT)]
 
 
 def latest_judged_answer_run(data_dir: Path) -> Path | None:
@@ -294,12 +301,12 @@ def chart_answers(data_dir: Path, path: Path, stamp: str) -> list[str] | None:
     ax.grid(axis="y", visible=False)
     ax.tick_params(axis="y", length=0)
     from matplotlib.patches import Patch
-    ax.legend(handles=[Patch(color=c, label=l) for _, l, c, _ in OUTCOMES], frameon=False, fontsize=8,
-              ncol=2, loc="upper center", bbox_to_anchor=(0.5, -0.32))
+    ax.legend(handles=[Patch(color=c, label=l) for _, l, c, _ in OUTCOMES], frameon=False, fontsize=7.5,
+              ncol=4, loc="lower left", bbox_to_anchor=(0.0, 1.0), handlelength=1.2, columnspacing=1.0)
     model = (summary.get("llm") or {}).get("model", "?")
     judge = (summary.get("judge_model") or {}).get("model", "?")
     _title(fig, f"Answers with citations: outcomes by retrieval (answerer {model}, judge {judge})")
-    fig.tight_layout(rect=(0, 0.04, 1, 0.92))
+    fig.tight_layout(rect=(0, 0.05, 1, 0.90))
     _save(fig, path, f"{stamp} · answer run {run.name}")
     return [run.name]
 

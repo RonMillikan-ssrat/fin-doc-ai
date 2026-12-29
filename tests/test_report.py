@@ -68,4 +68,20 @@ def test_answers_chart_uses_latest_judged_run(tmp_path):
     out = tmp_path / "answers.svg"
     assert chart_answers(tmp_path, out, "stamp") == ["20261201T000000Z-a"]   # unjudged newer run skipped
     text = out.read_text()
-    assert "Declined: sources insufficient" in text and "20261201T000000Z-a" in text
+    assert "Declined (sources insufficient)" in text and "20261201T000000Z-a" in text
+
+
+def test_hit_at_k_end_labels_do_not_overlap(tmp_path):
+    """Real data put dense (0.78) and hybrid (0.75) end labels on top of each other."""
+    import re
+
+    close = {("dense", "page", "auto-soft"): ({**HITS, 20: 0.78}, [1]),
+             ("hybrid", "page", "auto-soft"): ({**HITS, 20: 0.75}, [1])}
+    _run(tmp_path, "20261216T000000Z-x", close)
+    from findoc.report import EvalStore, chart_hit_at_k
+
+    out = tmp_path / "h.svg"
+    chart_hit_at_k(EvalStore.load(tmp_path), out, "s")
+    ys = {m.group(2): float(m.group(1)) for m in
+          re.finditer(r'y="([\d.]+)"[^>]*>(Dense \(bge-m3\) 0.78|Hybrid \(RRF\) 0.75)<', out.read_text())}
+    assert len(ys) == 2 and abs(ys["Dense (bge-m3) 0.78"] - ys["Hybrid (RRF) 0.75"]) >= 9  # >= one 8.5px line

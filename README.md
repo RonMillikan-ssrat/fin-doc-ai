@@ -236,6 +236,29 @@ which also hid one "cannot be calculated" conclusion. Fixes: prompt
 answer-v2 (under 150 words, plain text), max_tokens 1500, and a `truncated`
 flag plus partial-answer recovery so truncation is counted, never silent.
 
+Full run (150 questions, dense retrieval, prompt answer-v2, answerer and judge
+both claude-sonnet-5-6, run 20261228T234847Z-eb0ad479):
+
+| | Questions | Judged correct | Partial | Incorrect |
+|---|---|---|---|---|
+| Answered, evidence page retrieved | 66 | 63 | 1 | 2 |
+| Answered, evidence not retrieved | 28 | 19 | 6 | 3 |
+| All answered (coverage 63%) | 94 | 82 (87%) | 7 | 5 (5%) |
+| Declined (49 of them with no evidence retrieved) | 56 | | | |
+
+The model cited an evidence page in 72 of the 73 questions where retrieval
+supplied one; numeric match 58/67. Caveats: the judge was the same model as
+the answerer in this run (the config now uses a different judge model), and
+its verdicts are being checked by hand with `judge-sample` / `judge-agreement`.
+
+Judge checks:
+
+```bash
+findoc judge-sample --n 15        # stratified CSV; label human_verdict yourself first
+findoc judge-agreement data/eval/answers/<run>/judge_sample_seed0.csv   # accuracy + Cohen's kappa
+findoc eval-compare-answers <run A> <run B>                              # per-question sign tests
+```
+
 Local models: set `[llm] provider = "openai_compatible"` and point `base_url`
 at Ollama, llama.cpp server or vLLM on the GPU machine.
 

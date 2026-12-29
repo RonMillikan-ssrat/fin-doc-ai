@@ -110,6 +110,9 @@ class AnswerResult:
     n_numbers: int = 0           # numbers in the answer; large values flag table dumps
     judge: str | None = None
     judge_reason: str | None = None
+    judge_raw: str | None = None          # verbatim judge output, for audit and human review
+    judge_input_tokens: int | None = None
+    judge_output_tokens: int | None = None
     parse_mode: str = ""
     truncated: bool = False
     input_tokens: int | None = None
@@ -170,5 +173,58 @@ def summarize_answers(results: list[AnswerResult]) -> dict:
     judged = [r for r in results if r.judge]
     if judged:
         c = Counter(r.judge for r in judged)
+        ans = [r for r in judged if not r.insufficient]
+        ca = Counter(r.judge for r in ans)
+        ev = [r for r in ans if r.retrieved_evidence]
         out["judge"] = dict(c) | {"correct_rate": round(c["correct"] / len(judged), 4)}
+        # selective answering: coverage and accuracy among answered questions
+        out["selective"] = {
+            "coverage": round(len(ans) / n, 4),
+            "answered_correct_rate": round(ca["correct"] / len(ans), 4) if ans else None,
+            "answered_incorrect_rate": round(ca["incorrect"] / len(ans), 4) if ans else None,
+            "answered_with_evidence_correct_rate":
+                round(sum(r.judge == "correct" for r in ev) / len(ev), 4) if ev else None,
+            "refusals_judged_correct": sum(r.judge == "correct" and r.insufficient for r in judged),
+        }
+        out["judge_input_tokens"] = sum(r.judge_input_tokens or 0 for r in judged)
+        out["judge_output_tokens"] = sum(r.judge_output_tokens or 0 for r in judged)
     return out
+
+
+# ---------------- human spot check of the judge ----------------
+
+SAMPLE_FIELDS = ["id", "question", "gold", "answer", "insufficient", "judge", "judge_reason",
+                 "human_verdict", "human_notes"]
+VERDICTS = ("correct", "partially_correct", "incorrect")
+
+
+def judge_sample(results: list[dict], n: int, seed: int = 0) -> list[dict]:
+    """Stratified sample: each judge verdict represented in proportion, at least one each.
+
+    Deterministic for a given seed, so the sample itself is reproducible and auditable.
+    """
+    import random
+
+    rng = random.Random(seed)
+    by = {}
+    for r in results:
+        if r.get("judge"):
+            by.setdefault(r["judge"], []).append(r)
+    total = sum(len(v) for v in by.values())
+    picked = []
+    for verdict in sorted(by):
+        group = sorted(by[verdict], key=lambda r: r["id"])
+        k = max(1, round(n * len(group) / total)) if total else 0
+        picked += rng.sample(group, min(k, len(group)))
+    return sorted(picked, key=lambda r: r["id"])
+
+
+def cohen_kappa(a: list[str], b: list[str]) -> float | None:
+    """Agreement beyond chance between two raters over the same items."""
+    n = len(a)
+    if not n:
+        return None
+    po = sum(x == y for x, y in zip(a, b)) / n
+    labels = set(a) | set(b)
+    pe = sum((a.count(l) / n) * (b.count(l) / n) for l in labels)
+    return 1.0 if pe == 1 else round((po - pe) / (1 - pe), 4)

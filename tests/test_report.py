@@ -52,3 +52,20 @@ def test_report_is_byte_reproducible(tmp_path):
     a = build_report(tmp_path, tmp_path / "a", "s")
     b = build_report(tmp_path, tmp_path / "b", "s")
     assert a["charts"]["progression.svg"]["sha256"] == b["charts"]["progression.svg"]["sha256"]
+
+
+def test_answers_chart_uses_latest_judged_run(tmp_path):
+    from findoc.report import chart_answers
+
+    for run, judged in (("20261201T000000Z-a", True), ("20261202T000000Z-b", False)):
+        d = tmp_path / "eval/answers" / run
+        d.mkdir(parents=True)
+        rows = [{"id": "q1", "insufficient": False, "retrieved_evidence": True,
+                 "judge": "correct" if judged else None},
+                {"id": "q2", "insufficient": True, "retrieved_evidence": False, "judge": "incorrect" if judged else None}]
+        (d / "answers.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        (d / "summary.json").write_text(json.dumps({"llm": {"model": "m"}, "judge_model": {"model": "j"}}))
+    out = tmp_path / "answers.svg"
+    assert chart_answers(tmp_path, out, "stamp") == ["20261201T000000Z-a"]   # unjudged newer run skipped
+    text = out.read_text()
+    assert "Declined: sources insufficient" in text and "20261201T000000Z-a" in text

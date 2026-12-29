@@ -14,6 +14,8 @@
     findoc ask "question" [--retriever dense] [--k 5]
     findoc eval-answers [--limit N] [--judge]
     findoc report [--out DIR]
+    findoc eval-compare-answers RUN_A RUN_B
+    findoc judge-sample [--run RUN] [--n 15]   then   findoc judge-agreement FILE.csv
     findoc audit-verify
     findoc audit-log [--last N]
 
@@ -443,6 +445,8 @@ def cmd_eval_answers(args, cfg, ctx) -> int:
                 jr = judge.complete(JUDGE_SYSTEM, f"Question: {item['question']}\n\n"
                                     f"Reference answer: {item['answer']}\n\nCandidate answer: {ans.answer}")
                 res.judge, res.judge_reason = parse_judge(jr.text)
+                res.judge_raw = jr.text
+                res.judge_input_tokens, res.judge_output_tokens = jr.input_tokens, jr.output_tokens
             results.append(res)
         except LLMError as exc:
             failures.append((item["id"], str(exc)))
@@ -456,11 +460,10 @@ def cmd_eval_answers(args, cfg, ctx) -> int:
     path.write_text("".join(json.dumps(x.to_dict()) + "\n" for x in results))
     s = summarize_answers(results) | {
         "retriever": args.retriever, "index": args.index, "index_id": r.index_id, "k": args.k,
-        "llm": llm.describe(), "judge": (judge.describe() | {"prompt_version": JUDGE_PROMPT_VERSION})
-        if judge else None, "failures": failures,
+        "llm": llm.describe(),
+        "judge_model": (judge.describe() | {"prompt_version": JUDGE_PROMPT_VERSION}) if judge else None,
+        "failures": failures,
     }
-    if judge and "judge" in summarize_answers(results):
-        s["judge_verdicts"] = summarize_answers(results)["judge"]
     (out_dir / "summary.json").write_text(json.dumps(s, indent=1))
     ctx.output("answers", path)
     ctx.output("summary", out_dir / "summary.json")
@@ -476,8 +479,13 @@ def cmd_eval_answers(args, cfg, ctx) -> int:
               f"({s['numeric_match_rate']})")
         print(f"invalid citations: {s['invalid_citation_answers']}, uncited answers: {s['uncited_answers']}, "
               f"JSON parse fallbacks: {s['parse_fallbacks']}, truncated at max_tokens: {s['truncated']}")
-        if "judge_verdicts" in s:
-            print(f"judge: {s['judge_verdicts']}")
+        if "judge" in s:
+            sel = s["selective"]
+            print(f"judge ({s['judge_model']['model']}): {s['judge']}")
+            print(f"selective answering: coverage {sel['coverage']}, correct when answered "
+                  f"{sel['answered_correct_rate']}, incorrect when answered {sel['answered_incorrect_rate']}, "
+                  f"correct when answered with evidence {sel['answered_with_evidence_correct_rate']}")
+            print(f"judge tokens in/out: {s['judge_input_tokens']}/{s['judge_output_tokens']}")
         print(f"tokens in/out: {s['input_tokens']}/{s['output_tokens']}, median latency {s['median_latency_ms']} ms")
     print(f"per-question results: {out_dir}")
     return 1 if failures else 0
@@ -498,6 +506,86 @@ def cmd_report(args, cfg, ctx) -> int:
         print(f"  {name:20} from {', '.join(info['source_runs']) or '(diagram)'}")
     ctx.counts["charts"] = {k: v["source_runs"] for k, v in rep["charts"].items()}
     print(f"charts written to {out}")
+    return 0
+
+
+def _answer_run(d: Path, run: str | None) -> Path:
+    base = d / "eval" / "answers"
+    run = run or sorted(p.name for p in base.iterdir() if p.is_dir())[-1]
+    return base / run
+
+
+ANSWER_METRICS = {
+    "judge": lambda r: r.get("judge") == "correct",
+    "numeric": lambda r: r.get("numeric") == "match",
+    "cited": lambda r: bool(r.get("cited_evidence")),
+    "answered": lambda r: not r.get("insufficient"),
+}
+
+
+def cmd_eval_compare_answers(args, cfg, ctx) -> int:
+    from .eval.compare import compare_flag
+
+    d = _data_dir(cfg)
+    pa, pb = _answer_run(d, args.a) / "answers.jsonl", _answer_run(d, args.b) / "answers.jsonl"
+    ctx.input("a", pa)
+    ctx.input("b", pb)
+    a, b = load_results(pa), load_results(pb)
+    ids = {r["id"] for r in a} & {r["id"] for r in b}
+    a, b = [r for r in a if r["id"] in ids], [r for r in b if r["id"] in ids]
+    print(f"{pb.parent.name} (B) vs {pa.parent.name} (A), {len(ids)} shared questions")
+    for name, good in ANSWER_METRICS.items():
+        c = compare_flag(a, b, good)
+        ctx.counts[name] = {"wins": c.wins, "losses": c.losses, "ties": c.ties, "p": c.p_value}
+        verdict = "significant" if c.p_value < 0.05 else "not significant"
+        print(f"{name:9} wins {c.wins:3d}  losses {c.losses:3d}  ties {c.ties:3d}  "
+              f"sign-test p={c.p_value:.3f} ({verdict})")
+    return 0
+
+
+def cmd_judge_sample(args, cfg, ctx) -> int:
+    import csv
+
+    from .eval.answers import SAMPLE_FIELDS, judge_sample
+
+    run_dir = _answer_run(_data_dir(cfg), args.run)
+    src = run_dir / "answers.jsonl"
+    ctx.input("answers", src)
+    rows = judge_sample(load_results(src), args.n, args.seed)
+    out = run_dir / f"judge_sample_seed{args.seed}.csv"
+    with out.open("w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=SAMPLE_FIELDS, extrasaction="ignore")
+        w.writeheader()
+        for r in rows:
+            w.writerow({k: r.get(k, "") for k in SAMPLE_FIELDS} | {"human_verdict": "", "human_notes": ""})
+    ctx.output("sample", out)
+    print(f"{len(rows)} items -> {out}")
+    print("Fill in human_verdict (correct / partially_correct / incorrect) without looking at the judge "
+          "columns first, then run: findoc judge-agreement " + str(out))
+    return 0
+
+
+def cmd_judge_agreement(args, cfg, ctx) -> int:
+    import csv
+
+    from .eval.answers import VERDICTS, cohen_kappa
+
+    p = Path(args.csv)
+    ctx.input("labels", p)
+    rows = [r for r in csv.DictReader(p.open()) if r.get("human_verdict", "").strip()]
+    bad = [r["id"] for r in rows if r["human_verdict"].strip() not in VERDICTS]
+    if bad:
+        print(f"unrecognized human_verdict for {bad}; use one of {VERDICTS}")
+        return 1
+    h = [r["human_verdict"].strip() for r in rows]
+    j = [r["judge"].strip() for r in rows]
+    agree = sum(x == y for x, y in zip(h, j))
+    k = cohen_kappa(h, j)
+    ctx.counts.update(labeled=len(rows), agree=agree, kappa=k)
+    print(f"labeled {len(rows)}: judge agrees with you on {agree} ({agree / len(rows):.0%}), Cohen's kappa {k}")
+    for r in rows:
+        if r["human_verdict"].strip() != r["judge"].strip():
+            print(f"  {r['id']}: you={r['human_verdict'].strip()} judge={r['judge']}  {r['human_notes'][:80]}")
     return 0
 
 
@@ -542,6 +630,9 @@ AUDITED = {
     "ask": cmd_ask,
     "eval-answers": cmd_eval_answers,
     "report": cmd_report,
+    "eval-compare-answers": cmd_eval_compare_answers,
+    "judge-sample": cmd_judge_sample,
+    "judge-agreement": cmd_judge_agreement,
 }
 UNAUDITED = {"audit-verify": cmd_audit_verify, "audit-log": cmd_audit_log}
 
@@ -617,6 +708,15 @@ def build_parser() -> argparse.ArgumentParser:
             sp.add_argument("--judge", action="store_true", help="also grade with an LLM judge ([judge] config)")
     add("report", "website charts (SVG) from the latest eval runs").add_argument(
         "--out", help="output folder (default data/report/<run_id>)")
+    ca = add("eval-compare-answers", "paired wins/losses + sign test between two answer eval runs")
+    ca.add_argument("a", help="baseline answer run id")
+    ca.add_argument("b", help="candidate answer run id")
+    js = add("judge-sample", "export a stratified sample of judged answers for human review (CSV)")
+    js.add_argument("--run", help="answer eval run id (default: latest)")
+    js.add_argument("--n", type=int, default=15)
+    js.add_argument("--seed", type=int, default=0)
+    jg = add("judge-agreement", "agreement between your labels and the judge (accuracy + Cohen's kappa)")
+    jg.add_argument("csv")
     add("audit-verify", "verify the audit log hash chains")
     add("audit-log", "show recent audited runs").add_argument("--last", type=int, default=20)
     return p

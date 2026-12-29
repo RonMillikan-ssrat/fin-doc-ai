@@ -11,6 +11,8 @@ Charts (static SVG for a static site; axis and direct labels carry the values):
   win_loss.svg       per-question wins/losses for each change, with sign-test p
   hit_at_k.svg       hit@k curves for BM25 / dense / hybrid
   chunk_tradeoff.svg chunk coverage upper bound vs dense hit@5, per chunk set
+  answers.svg        selective answering: judged outcomes split by whether the
+                     evidence page was retrieved (latest answer run with a judge)
   pipeline.svg       platform diagram with the audit chain (drawn, no data)
 
 Colors: reference palette (dataviz skill) categorical slots 1-3 for the three
@@ -241,6 +243,67 @@ def chart_chunk_tradeoff(st: EvalStore, coverage: dict | None, path: Path, stamp
     return sorted(runs)
 
 
+# Answer outcomes are states, so they use the status palette, always with text labels
+OUTCOMES = [("correct", "Answered, judged correct", "#0aac23", SURFACE),
+            ("partially_correct", "Answered, partially correct", "#fbb315", TEXT),
+            ("incorrect", "Answered, judged incorrect", "#dc3c3d", SURFACE),
+            ("refused", "Declined: sources insufficient", "#bdbdbd", TEXT)]
+
+
+def latest_judged_answer_run(data_dir: Path) -> Path | None:
+    base = data_dir / "eval" / "answers"
+    if not base.exists():
+        return None
+    for run in sorted((p for p in base.iterdir() if p.is_dir()), reverse=True):
+        f = run / "answers.jsonl"
+        if f.exists() and any(json.loads(l).get("judge") for l in f.read_text().splitlines() if l.strip()):
+            return run
+    return None
+
+
+def chart_answers(data_dir: Path, path: Path, stamp: str) -> list[str] | None:
+    run = latest_judged_answer_run(data_dir)
+    if run is None:
+        return None
+    rows = [json.loads(l) for l in (run / "answers.jsonl").read_text().splitlines() if l.strip()]
+    summary = json.loads((run / "summary.json").read_text()) if (run / "summary.json").exists() else {}
+
+    def outcome(r):
+        return "refused" if r["insufficient"] else (r.get("judge") or "incorrect")
+
+    groups = [("Evidence page retrieved", [r for r in rows if r["retrieved_evidence"]]),
+              ("Evidence page not retrieved", [r for r in rows if not r["retrieved_evidence"]]),
+              ("All questions", rows)]
+    plt = _plt()
+    fig, ax = plt.subplots(figsize=(8, 3.1))
+    ys = [2, 1, 0]
+    for y, (label, grp) in zip(ys, groups):
+        left = 0
+        for key, _, color, ink in OUTCOMES:
+            cnt = sum(outcome(r) == key for r in grp)
+            if not cnt:
+                continue
+            ax.barh(y, cnt, left=left, height=0.55, color=color, edgecolor=SURFACE, linewidth=2)
+            if cnt / max(len(rows), 1) > 0.03:
+                ax.text(left + cnt / 2, y, str(cnt), ha="center", va="center", fontsize=8.5, color=ink)
+            left += cnt
+        ax.text(left + len(rows) * 0.01, y, f"n={len(grp)}", va="center", fontsize=8.5, color=TEXT2)
+    ax.set_yticks(ys, [g[0] for g in groups], fontsize=9)
+    ax.set_xlim(0, len(rows) * 1.1)
+    ax.set_xlabel("Questions")
+    ax.grid(axis="y", visible=False)
+    ax.tick_params(axis="y", length=0)
+    from matplotlib.patches import Patch
+    ax.legend(handles=[Patch(color=c, label=l) for _, l, c, _ in OUTCOMES], frameon=False, fontsize=8,
+              ncol=2, loc="upper center", bbox_to_anchor=(0.5, -0.32))
+    model = (summary.get("llm") or {}).get("model", "?")
+    judge = (summary.get("judge_model") or {}).get("model", "?")
+    _title(fig, f"Answers with citations: outcomes by retrieval (answerer {model}, judge {judge})")
+    fig.tight_layout(rect=(0, 0.04, 1, 0.92))
+    _save(fig, path, f"{stamp} · answer run {run.name}")
+    return [run.name]
+
+
 PIPELINE_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 300" font-family="DejaVu Sans, Arial, sans-serif">
 <rect width="900" height="300" fill="{surface}"/>
 <defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="{text2}"/></marker></defs>
@@ -298,7 +361,8 @@ def build_report(data_dir: Path, out_dir: Path, stamp: str) -> dict:
     for name, fn in (("progression.svg", lambda p: chart_progression(st, p, stamp)),
                      ("win_loss.svg", lambda p: chart_win_loss(st, p, stamp)),
                      ("hit_at_k.svg", lambda p: chart_hit_at_k(st, p, stamp)),
-                     ("chunk_tradeoff.svg", lambda p: chart_chunk_tradeoff(st, latest_coverage(data_dir), p, stamp))):
+                     ("chunk_tradeoff.svg", lambda p: chart_chunk_tradeoff(st, latest_coverage(data_dir), p, stamp)),
+                     ("answers.svg", lambda p: chart_answers(data_dir, p, stamp))):
         runs = fn(out_dir / name)
         if runs is not None:
             made[name] = {"source_runs": runs}

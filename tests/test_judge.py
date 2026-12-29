@@ -99,6 +99,8 @@ def test_eval_answers_cli_with_judge_then_spot_check(tmp_path, monkeypatch, caps
     assert cli.main(["judge-sample", "--config", str(cfg), "--n", "3"]) == 0
     sample = run_dir / "judge_sample_seed0.csv"
     rows = list(csv.DictReader(sample.open()))
+    assert all(r["question"] == "dividend declared per share" for r in rows)   # filled from golden set
+    assert cli.main(["judge-sample", "--config", str(cfg), "--n", "3"]) == 1       # won't overwrite labels
     rows[0]["human_verdict"] = "correct"
     rows[1]["human_verdict"] = "incorrect"
     with sample.open("w", newline="") as fh:
@@ -127,3 +129,50 @@ def test_judge_agreement_reads_excel_utf8_bom_csv(tmp_path, capsys):
                  encoding="utf-8-sig")
     assert cli.main(["judge-agreement", "--config", str(cfg), str(f)]) == 0
     assert "labeled 2: judge agrees with you on 1 (50%)" in capsys.readouterr().out
+
+
+def test_rejudge_regrades_stored_answers_without_reanswering(tmp_path, monkeypatch, capsys):
+    import findoc.cli as cli
+
+    data, cfg = _project(tmp_path)
+    calls = {"answerer": 0, "old": 0, "new": 0}
+
+    def first_llm(spec, session=None):
+        if spec.model == "grader":  # first run's judge says "correct" for everything
+            return Counting("old", '{"verdict": "correct", "reason": "x"}')
+        return Counting("answerer", '{"answer": "Dividend declared [S1].", "citations": ["S1"], "insufficient": false}')
+
+    class Counting(FakeLLM):
+        def complete(self, system, user):
+            calls[self.model] += 1
+            return super().complete(system, user)
+
+    monkeypatch.setattr(cli, "make_llm", first_llm)
+    common = ["--config", str(cfg), "--retriever", "bm25", "--entities", str(tmp_path / "none.toml")]
+    assert cli.main(["eval-answers", "--judge", *common]) == 0
+    (src_run,) = [p.name for p in (data / "eval/answers").iterdir()]
+
+    verdicts = iter(['{"verdict": "incorrect", "reason": "y"}', '{"verdict": "correct", "reason": "z"}'] * 2)
+
+    class Strict(FakeLLM):
+        def complete(self, system, user):
+            calls["new"] += 1
+            assert "Candidate answer: Dividend declared [S1]." in user and "Question: dividend" in user
+            self.text = next(verdicts)
+            return super().complete(system, user)
+
+    monkeypatch.setattr(cli, "make_llm", lambda spec, session=None: Strict("strict-grader", ""))
+    before = calls["answerer"]
+    capsys.readouterr()
+    assert cli.main(["rejudge", "--config", str(cfg), src_run]) == 0
+    assert calls["answerer"] == before and calls["new"] == 4       # graded only, nothing re-answered
+    out = capsys.readouterr().out
+    assert "same verdict 2/4" in out and "before but not now: 2" in out
+    (new_run,) = [p for p in (data / "eval/answers").iterdir() if p.name != src_run]  # same-second ids
+    s = json.loads((new_run / "summary.json").read_text())
+    assert s["rejudge_of"] == src_run and s["judge_model"]["model"] == "strict-grader"
+    assert s["llm"]["model"] == "answerer" and s["judge"] == {"incorrect": 2, "correct": 2, "correct_rate": 0.5}
+    row = json.loads((new_run / "answers.jsonl").read_text().splitlines()[0])
+    assert row["previous_judge"] == "correct" and row["judge"] == "incorrect"
+    # the two runs can be compared directly
+    assert cli.main(["eval-compare-answers", "--config", str(cfg), src_run, new_run.name]) == 0

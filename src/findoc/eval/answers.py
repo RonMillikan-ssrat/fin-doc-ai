@@ -83,6 +83,10 @@ def numeric_verdict(gold: str, pred: str) -> str | None:
     return "match" if all(any(numbers_match(x, y) for y in p) for x in g) else "mismatch"
 
 
+def judge_prompt(question: str, gold: str, answer: str) -> str:
+    return f"Question: {question}\n\nReference answer: {gold}\n\nCandidate answer: {answer}"
+
+
 def parse_judge(text: str) -> tuple[str, str]:
     s, e = text.find("{"), text.rfind("}")
     try:

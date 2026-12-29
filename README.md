@@ -257,6 +257,8 @@ Judge checks:
 findoc judge-sample --n 15        # stratified CSV; label human_verdict yourself first
 findoc judge-agreement data/eval/answers/<run>/judge_sample_seed0.csv   # accuracy + Cohen's kappa
 findoc eval-compare-answers <run A> <run B>                              # per-question sign tests
+findoc rejudge <run>              # re-grade stored answers with the current [judge] model; reports
+                                  # agreement with the previous judge (kappa) and who flipped
 ```
 
 Local models: set `[llm] provider = "openai_compatible"` and point `base_url`

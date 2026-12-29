@@ -16,6 +16,7 @@
     findoc report [--out DIR]
     findoc eval-compare-answers RUN_A RUN_B
     findoc judge-sample [--run RUN] [--n 15]   then   findoc judge-agreement FILE.csv
+    findoc rejudge RUN_ID [--limit N]
     findoc audit-verify
     findoc audit-log [--last N]
 
@@ -44,7 +45,9 @@ from .http import HttpClient
 from .index.bm25 import BM25Params
 from .answer import answer_question, audit_answer
 from .dense import DenseRetriever, HybridRetriever, ModelSpec, build_dense_index
-from .eval.answers import JUDGE_PROMPT_VERSION, JUDGE_SYSTEM, parse_judge, score_answer, summarize_answers
+from .eval.answers import (
+    JUDGE_PROMPT_VERSION, JUDGE_SYSTEM, AnswerResult, judge_prompt, parse_judge, score_answer, summarize_answers,
+)
 from .llm import LLMError, LLMSpec, make_llm
 from .query import QueryUnderstanding
 from .retrieve import Filter, Retriever, StaleIndexError, audited_search, build_index
@@ -442,8 +445,7 @@ def cmd_eval_answers(args, cfg, ctx) -> int:
             audit_answer(d, ans, resp, user, f"{ctx.run_id}:{item['id']}")
             res = score_answer(item, ans, (resp.input_tokens, resp.output_tokens))
             if judge:
-                jr = judge.complete(JUDGE_SYSTEM, f"Question: {item['question']}\n\n"
-                                    f"Reference answer: {item['answer']}\n\nCandidate answer: {ans.answer}")
+                jr = judge.complete(JUDGE_SYSTEM, judge_prompt(item["question"], item["answer"], ans.answer))
                 res.judge, res.judge_reason = parse_judge(jr.text)
                 res.judge_raw = jr.text
                 res.judge_input_tokens, res.judge_output_tokens = jr.input_tokens, jr.output_tokens
@@ -548,11 +550,20 @@ def cmd_judge_sample(args, cfg, ctx) -> int:
 
     from .eval.answers import SAMPLE_FIELDS, judge_sample
 
-    run_dir = _answer_run(_data_dir(cfg), args.run)
+    d = _data_dir(cfg)
+    run_dir = _answer_run(d, args.run)
     src = run_dir / "answers.jsonl"
-    ctx.input("answers", src)
-    rows = judge_sample(load_results(src), args.n, args.seed)
     out = run_dir / f"judge_sample_seed{args.seed}.csv"
+    if out.exists() and not args.force:
+        print(f"{out} already exists (it may hold your labels); move it aside or pass --force to overwrite")
+        return 1
+    ctx.input("answers", src)
+    golden_path = d / "golden" / "financebench.jsonl"
+    ctx.input("golden", golden_path)
+    questions = {g["id"]: g["question"] for g in load_golden(golden_path)}
+    rows = judge_sample(load_results(src), args.n, args.seed)
+    for r in rows:  # answer results don't store the question text; take it from the golden set
+        r["question"] = r.get("question") or questions.get(r["id"], "")
     with out.open("w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=SAMPLE_FIELDS, extrasaction="ignore")
         w.writeheader()
@@ -589,6 +600,88 @@ def cmd_judge_agreement(args, cfg, ctx) -> int:
         if r["human_verdict"].strip() != r["judge"].strip():
             print(f"  {r['id']}: you={r['human_verdict'].strip()} judge={r['judge']}  {(r.get('human_notes') or '')[:80]}")
     return 0
+
+
+def cmd_rejudge(args, cfg, ctx) -> int:
+    """Grade the stored answers of an earlier run with the current [judge] model.
+
+    Answers are not regenerated, so the only thing that changes is the grader;
+    comparing old and new verdicts measures how much the verdicts depend on the judge.
+    """
+    from dataclasses import fields
+
+    from .eval.answers import cohen_kappa
+    from .eval.compare import compare_flag
+
+    d = _data_dir(cfg)
+    src_dir = d / "eval" / "answers" / args.run
+    src = src_dir / "answers.jsonl"
+    ctx.input("answers", src)
+    golden = {g["id"]: g for g in load_golden(d / "golden" / "financebench.jsonl")}
+    rows = load_results(src)
+    if args.limit:
+        rows = rows[: args.limit]
+    judge = make_llm(LLMSpec(**(cfg.get("llm", {}) | cfg.get("judge", {}))))
+    src_summary = json.loads((src_dir / "summary.json").read_text()) if (src_dir / "summary.json").exists() else {}
+    print(f"re-grading {len(rows)} stored answers from {args.run} with {judge.provider}:{judge.model}")
+    known = {f.name for f in fields(AnswerResult)}
+    results, failures, prev = [], [], {}
+    for i, row in enumerate(rows, 1):
+        res = AnswerResult(**{k: v for k, v in row.items() if k in known})
+        prev[res.id] = row.get("judge")
+        try:
+            jr = judge.complete(JUDGE_SYSTEM, judge_prompt(golden[res.id]["question"], res.gold, res.answer))
+            res.judge, res.judge_reason = parse_judge(jr.text)
+            res.judge_raw, res.judge_input_tokens, res.judge_output_tokens = jr.text, jr.input_tokens, jr.output_tokens
+            results.append(res)
+        except LLMError as exc:
+            failures.append((res.id, str(exc)))
+            print(f"  {res.id}: FAILED {exc}")
+            if len(failures) >= 5 and not results:
+                print("  stopping: the first 5 calls all failed")
+                break
+        if i % 25 == 0:
+            print(f"  {i}/{len(rows)}")
+    out_dir = d / "eval" / "answers" / ctx.run_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_rows = [r.to_dict() | {"previous_judge": prev[r.id]} for r in results]
+    (out_dir / "answers.jsonl").write_text("".join(json.dumps(r) + "\n" for r in out_rows))
+    s = summarize_answers(results) | {
+        "rejudge_of": args.run,
+        "retriever": src_summary.get("retriever"), "index": src_summary.get("index"),
+        "index_id": src_summary.get("index_id"), "k": src_summary.get("k"), "llm": src_summary.get("llm"),
+        "judge_model": judge.describe() | {"prompt_version": JUDGE_PROMPT_VERSION},
+        "previous_judge_model": src_summary.get("judge_model"), "failures": failures,
+    }
+    paired = [r for r in out_rows if r["previous_judge"]]
+    if paired:
+        old, new = [r["previous_judge"] for r in paired], [r["judge"] for r in paired]
+        c = compare_flag([{"id": r["id"], "ok": r["previous_judge"] == "correct"} for r in paired],
+                         [{"id": r["id"], "ok": r["judge"] == "correct"} for r in paired], lambda x: x["ok"])
+        s["judge_vs_previous"] = {
+            "compared": len(paired), "same_verdict": sum(a == b for a, b in zip(old, new)),
+            "kappa": cohen_kappa(old, new),
+            "now_correct_was_not": c.wins, "was_correct_now_not": c.losses, "sign_test_p": c.p_value,
+        }
+    (out_dir / "summary.json").write_text(json.dumps(s, indent=1))
+    ctx.output("answers", out_dir / "answers.jsonl")
+    ctx.output("summary", out_dir / "summary.json")
+    ctx.counts["summary"] = s
+    if results:
+        sel = s["selective"]
+        print(f"\njudge ({judge.model}): {s['judge']}")
+        print(f"selective answering: coverage {sel['coverage']}, correct when answered "
+              f"{sel['answered_correct_rate']}, incorrect when answered {sel['answered_incorrect_rate']}, "
+              f"correct when answered with evidence {sel['answered_with_evidence_correct_rate']}")
+    if "judge_vs_previous" in s:
+        v = s["judge_vs_previous"]
+        print(f"vs previous judge ({(s['previous_judge_model'] or {}).get('model', '?')}): same verdict "
+              f"{v['same_verdict']}/{v['compared']}, kappa {v['kappa']}; now 'correct' but not before: "
+              f"{v['now_correct_was_not']}, before but not now: {v['was_correct_now_not']} "
+              f"(sign-test p={v['sign_test_p']:.3f})")
+    print(f"judge tokens in/out: {s.get('judge_input_tokens')}/{s.get('judge_output_tokens')}")
+    print(f"results: {out_dir}")
+    return 1 if failures else 0
 
 
 def cmd_audit_verify(args, cfg) -> int:
@@ -635,6 +728,7 @@ AUDITED = {
     "eval-compare-answers": cmd_eval_compare_answers,
     "judge-sample": cmd_judge_sample,
     "judge-agreement": cmd_judge_agreement,
+    "rejudge": cmd_rejudge,
 }
 UNAUDITED = {"audit-verify": cmd_audit_verify, "audit-log": cmd_audit_log}
 
@@ -717,8 +811,12 @@ def build_parser() -> argparse.ArgumentParser:
     js.add_argument("--run", help="answer eval run id (default: latest)")
     js.add_argument("--n", type=int, default=15)
     js.add_argument("--seed", type=int, default=0)
+    js.add_argument("--force", action="store_true", help="overwrite an existing sample CSV")
     jg = add("judge-agreement", "agreement between your labels and the judge (accuracy + Cohen's kappa)")
     jg.add_argument("csv")
+    rj = add("rejudge", "re-grade a run's stored answers with the current [judge] model (no re-answering)")
+    rj.add_argument("run", help="answer eval run id to re-grade")
+    rj.add_argument("--limit", type=int, default=0, help="only the first N answers (trial runs)")
     add("audit-verify", "verify the audit log hash chains")
     add("audit-log", "show recent audited runs").add_argument("--last", type=int, default=20)
     return p
